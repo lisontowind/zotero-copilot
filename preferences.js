@@ -1,5 +1,6 @@
 var ZoteroCopilotPreferences = {
 	PREF_BRANCH: "extensions.zotero-copilot.",
+	HTML_NS: "http://www.w3.org/1999/xhtml",
 	initialized: false,
 	currentProviderID: "",
 	currentModelID: "",

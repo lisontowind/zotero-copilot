@@ -17,6 +17,11 @@ function run(args) {
 
 for (const file of [...runtimeFiles, ...markdown, ...scripts]) run(["--check", file]);
 console.log("JavaScript syntax checks passed");
-for (const file of ["mineru-reading-harness.js", "markdown-copy-harness.js", "chat-runtime-harness.js"]) {
+for (const file of [
+	"mineru-reading-harness.js",
+	"markdown-copy-harness.js",
+	"chat-runtime-harness.js",
+	"preferences-model-picker-harness.js"
+]) {
 	run([path.join("scripts", file)]);
 }

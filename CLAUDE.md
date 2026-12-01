@@ -7,7 +7,7 @@ This repository contains a Zotero 8–10 plugin that adds a standalone Copilot s
 Current plugin identity:
 
 - Add-on ID: `zotero-copilot@example.com`
-- Current version: `0.3.32`
+- Current version: `0.3.33`
 - Author: `Lisontowind`
 - GitHub repo: `https://github.com/lisontowind/zotero-copilot`
 
@@ -497,7 +497,7 @@ Default pref declarations.
 - Avoid changing storage shape casually; multiple migration paths already exist.
 - The sidebar `Duplicate` button clones the current session and opens the clone. It does not copy text to the clipboard.
 - Session auto-titling runs when the first user message is sent and can use a dedicated title model.
-- Run `node scripts/check.js` before packaging changes. It checks syntax and all three regression harnesses; branch/PR checks and tagged releases use the same entry point.
+- Run `node scripts/check.js` before packaging changes. It checks syntax and runs the MinerU reader, Markdown copy, chat runtime, and model picker regressions. Branch and pull request checks and tagged releases use the same entry point.
 - During generation, keep the session switcher stable and avoid refresh paths that destroy the in-flight streaming node.
 - Stop generation must keep the reader-cancel fallback path intact when a usable global `AbortController` is unavailable.
 - Be careful when touching `renderMessages(...)`, `refreshSessions(...)`, `switchToSession(...)`, and `runUserTurn(...)` together.
@@ -510,13 +510,13 @@ Default pref declarations.
 
 ## Current Status Summary
 
-As of version `0.3.32`:
+As of version `0.3.33`:
 
 - Plugin installs from `dist\\zotero-copilot-0.3.32.xpi` and packaging is done through `build.ps1`
 - Zotero `8.0` through `10.0.*` are supported. Library tools prefer `getSelectedLibraryIDs()` on Zotero 10 and retain the singular fallback for Zotero 8/9; selections spanning libraries require an explicit single-library selection.
 - Send/stop failures restore the composer, background titles preserve later edits, and stale request callbacks cannot replace a newer turn
 - Outbound message context shares a serialized-character budget with source deduplication and trimming notices
-- Syntax and all three regression harnesses run for branch/PR checks and before tagged releases
+- Syntax and regression checks run on branch pushes, pull requests, and tagged releases
 - MinerU Markdown and HTML parse attachments share a reader with companion Markdown and embedded JSON fallback
 - Preferences pane supports provider/model/system-prompt management plus chat history count and temperature
 - Session persistence under one Zotero store item exists

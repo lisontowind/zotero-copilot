@@ -47,7 +47,7 @@ With Node.js 20 or newer, run:
 node scripts/check.js
 ```
 
-This checks JavaScript syntax and runs the MinerU reader, Markdown copy, and chat-runtime regressions. The chat checks cover Zotero 8–10 library selection, save failures, cancellation, late responses, background titles, context budgets, and stream boundaries without making network requests. Branch pushes and pull requests run these checks and build the XPI; tagged releases run the checks before packaging and publishing.
+This checks JavaScript syntax and runs the MinerU reader, Markdown copy, chat runtime, and model picker regressions. The chat checks cover Zotero 8–10 library selection, save failures, cancellation, late responses, background titles, context budgets, and stream boundaries without making network requests. Branch pushes and pull requests run these checks and build the XPI; tagged releases run the checks before packaging and publishing.
 
 ### Build
 
