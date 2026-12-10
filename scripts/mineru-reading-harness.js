@@ -81,11 +81,12 @@ async function main() {
 			items.set(2, html);
 			files.set('/storage/paper.md', markdown);
 		} };
-	assert.equal(await c.ensureMineruMarkdownAttachment(parent, { ZoteroMineru: runtime }), html);
+	assert.equal(await c.ensureMineruMarkdownAttachment(parent, { ZoteroMineru: runtime, confirm: () => true }, { fromChat: true }), html);
 	assert.equal((await c.readAttachmentMarkdown(html)).markdown, markdown);
 	assert.equal(parses, 1);
 	files.set('/storage/paper.md', 'x'.repeat(70000));
 	assert.equal((await c.buildMineruSummaryPlainText(html)).length, 60000);
+	await checkConfirmation();
 	console.log('MinerU attachment reading regression checks passed');
 }
 
@@ -162,21 +163,101 @@ async function checkRelations() {
 		const runtime = { getSettings: () => ({ apiToken: 'test' }),
 			async parseAttachmentWithMineru(source) { assert.equal(source, a); return { markdownText: 'Article A' }; },
 			async saveResultAsMarkdownAttachment() { return { attachment: ra, warning: 'link failed' }; } };
-		assert.equal(await c.ensureMineruMarkdownAttachment(article, { ZoteroMineru: runtime }), ra);
+		const window = { ZoteroMineru: runtime, confirm: () => true };
+		assert.equal(await c.ensureMineruMarkdownAttachment(article, window, { fromChat: true }), ra);
 		assert(warnings.some(message => message.includes('link failed')));
 		runtime.parseAttachmentWithMineru = async () => ({ markdownText: 'Live raw text' });
-		const live = await c.extractPDFTextWithFallback(a, article, { ZoteroMineru: runtime });
+		const live = await c.extractPDFTextWithFallback(a, article, window, { fromChat: true });
 		assert.equal(live.text, 'Article A');
 		assert.equal(live.parser, 'mineru-live');
 		a.parentItemID = null;
-		assert.equal((await c.extractPDFTextWithFallback(a, null, { ZoteroMineru: runtime })).text, 'Article A');
+		assert.equal((await c.extractPDFTextWithFallback(a, null, window, { fromChat: true })).text, 'Article A');
 		runtime.saveResultAsMarkdownAttachment = async () => { link(a, ra); };
-		assert.equal(await c.ensureMineruMarkdownAttachment(article, { ZoteroMineru: runtime }), ra);
+		assert.equal(await c.ensureMineruMarkdownAttachment(article, window, { fromChat: true }), ra);
 	} finally {
 		items.clear();
 		for (const [id, item] of originalItems) items.set(id, item);
 		c.getCurrentReaderPDFAttachment = originalReader;
 		c.log = originalLog;
 	}
+}
+
+async function checkConfirmation() {
+	const first = { ...pdf, key: 'FIRSTPDF', id: 31, parentItemID: 41 };
+	const second = { ...pdf, key: 'SECONDPDF', id: 32, parentItemID: 42 };
+	const articles = [first, second].map(source => ({ ...parent, id: source.parentItemID,
+		key: `ARTICLE${source.id}`, getAttachments: () => [source.id], getNotes: () => [], getField: () => source.key }));
+	for (const item of [parent, ...articles, first, second]) items.set(item.id, item);
+	const events = [];
+	let approve = true;
+	const window = { confirm(message) {
+		assert.match(message, /PDF 原文件上传到 MinerU/);
+		assert.match(message, /FIRSTPDF/);
+		events.push('confirm');
+		return approve;
+	}, ZoteroMineru: {
+		getSettings: () => ({ apiToken: 'test' }),
+		async parseAttachmentWithMineru(source) { events.push(source.key); return { markdownText: 'Parsed text' }; },
+		async saveResultAsMarkdownAttachment() {},
+		getLLMSettings: () => ({ apiBaseURL: 'https://example.invalid', apiKey: 'test', model: 'test' }),
+		async callLLMForSummary() { assert.fail('Canceled batch sent a summary request'); },
+		async saveSummaryAsNote() { assert.fail('Canceled batch saved a summary'); }
+	} };
+	const state = { window, pendingSourceRefs: [] };
+	c.renderPendingSources = () => {};
+	c.setStatus = (_state, status) => { state.status = status; };
+	c.getChatHistoryMessageCount = () => 6;
+	const prepareForChat = async () => {
+		const messages = [{ role: 'user', sourceRefs: state.pendingSourceRefs }];
+		const prepared = await c.resolvePendingChatSources(state, messages, { fromChat: true, isCanceled: () => false });
+		return prepared.messages[0].sourceRefs;
+	};
+	assert.equal((await c.extractPDFTextWithFallback(first, articles[0], window)).parser, 'zotero-fulltext');
+	assert.deepEqual(events, []);
+	await c.addPendingItemsToComposer(state, [parent, ...articles]);
+	assert.deepEqual(events, []);
+	assert.equal(state.pendingSourceRefs.length, 3);
+	const approvedSources = await prepareForChat();
+	assert.deepEqual(events, ['confirm', first.key, second.key]);
+	assert.deepEqual(approvedSources.map(ref => ref.parser), ['mineru-markdown', 'mineru-live', 'mineru-live']);
+	state.pendingSourceRefs = [];
+	events.length = 0;
+	approve = false;
+	await c.addPendingItemsToComposer(state, [first, second]);
+	assert.deepEqual(events, []);
+	const localSources = await prepareForChat();
+	assert.deepEqual(events, ['confirm']);
+	assert.deepEqual(localSources.map(ref => ref.parser), ['zotero-fulltext', 'zotero-fulltext']);
+
+	state.pendingSourceRefs = [];
+	events.length = 0;
+	await c.addPendingSummariesToComposer(state, articles);
+	assert.deepEqual(events, []);
+	assert.equal(state.pendingSourceRefs.length, 2);
+	assert.equal((await prepareForChat()).length, 0);
+	assert.deepEqual(events, ['confirm']);
+	assert.match(state.requestContextNotice, /已取消将 PDF 上传到 MinerU/);
+
+	events.length = 0;
+	const llm = { apiBaseURL: 'https://example.invalid', apiKey: 'test', model: 'test' };
+	c.buildEnabledToolDefinitions = () => [{ type: 'function', function: { name: 'get_article_content' } }];
+	c.getLLMTemperature = () => 0;
+	c.resolveItemRef = key => articles.find(item => item.key === key);
+	let round = 0;
+	c.requestChatCompletionJSON = async ({ payload }) => {
+		const previous = payload.messages.at(-1);
+		if (previous.role === 'tool') {
+			assert.deepEqual(JSON.parse(previous.content), { ok: false, error: '已取消将 PDF 上传到 MinerU' });
+		}
+		const item = articles[round++];
+		const message = item ? { tool_calls: [{ id: item.key, type: 'function', function: {
+			name: 'get_article_content', arguments: JSON.stringify({ itemRef: item.key })
+		} }] } : { content: 'Canceled uploads' };
+		return { choices: [{ message }] };
+	};
+	const messages = [{ role: 'user', content: 'Read both articles' }];
+	assert.equal(await c.requestMessagesCompletionWithTools({ llm, messages, window }), 'Canceled uploads');
+	assert.equal(round, 3);
+	assert.deepEqual(events, ['confirm']);
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

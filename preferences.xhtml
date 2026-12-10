@@ -11,6 +11,18 @@
 			在这里管理供应商、模型和系统提示词。聊天面板输入框上方可以直接切换模型与系统提示词，也可以随时回到这里继续维护。
 		</html:p>
 
+		<html:section id="copilot-storage" class="copilot-pref-section">
+			<html:h3>对话存储</html:h3>
+			<html:label for="copilot-storage-path">当前数据库文件</html:label>
+			<html:input id="copilot-storage-path" class="copilot-storage-path" type="text" readonly="readonly" />
+			<html:div class="copilot-pref-actions copilot-storage-actions">
+				<html:button id="copilot-change-storage" type="button">更换文件夹…</html:button>
+				<html:button id="copilot-open-storage" type="button">打开文件夹</html:button>
+				<html:span id="copilot-storage-status" class="copilot-pref-helper" role="status"></html:span>
+			</html:div>
+			<html:p class="copilot-pref-helper">独立会话和阅读笔记共用此数据库。更换到新位置时会复制现有对话，并保留原文件。</html:p>
+		</html:section>
+
 		<html:section class="copilot-pref-section">
 			<html:h3>供应商</html:h3>
 			<html:div class="copilot-pref-grid">

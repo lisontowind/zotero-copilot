@@ -7,11 +7,11 @@ ZoteroCopilot = {
 	sessionSaveQueues: new Map(),
 
 	PREF_BRANCH: "extensions.zotero-copilot.",
-	COLLECTION_NAME: "Zotero Copilot Chats",
 	STORE_ITEM_TITLE: "Zotero Copilot Sessions",
 	CHAT_TAG: "#Zotero-Copilot-Chat",
 	CONVERSATION_FILE_NAME: "conversation.json",
-	SESSION_FILE_PREFIX: "session-",
+	SESSION_STORAGE_DIRECTORY: "zotero-copilot",
+	SESSION_DATABASE_NAME: "zotero-copilot.sqlite",
 	DEFAULT_SESSION_TITLE: "新会话",
 	DEFAULT_SYSTEM_PROMPT_NAME: "默认学术助手",
 	DEFAULT_SYSTEM_PROMPT_CONTENT: "You are Zotero Copilot, an academic research assistant embedded in Zotero. Use the provided source context snapshots when relevant. If context is insufficient, say so explicitly. Respond in the user's language unless asked otherwise.",
@@ -50,6 +50,17 @@ ZoteroCopilot = {
 
 	async main() {
 		this.log(`Loaded v${this.version}`);
+	},
+
+	async shutdown() {
+		const requests = (Zotero.getMainWindows?.() || []).map(window => this.windows.get(window));
+		this.removeFromAllWindows();
+		await Promise.allSettled(requests.map(state => state?.currentStreaming?.finalizingPromise));
+		await this.sessionStorageOperation?.catch(error => Zotero.logError(error));
+		await Promise.allSettled(this.sessionSaveQueues.values());
+		if (this.sessionStorePromise) {
+			await this.sessionStorePromise.then(store => store.close()).catch(error => Zotero.logError(error));
+		}
 	},
 
 	addToAllWindows() {
@@ -101,6 +112,7 @@ ZoteroCopilot = {
 			resizeStartHeight: 0,
 			...ui,
 			currentSession: null,
+			sessionMode: "independent",
 			sessions: [],
 			isSending: false,
 			requestAbortController: null,
@@ -118,12 +130,9 @@ ZoteroCopilot = {
 		};
 		this.windows.set(window, state);
 		this.attachViewListeners(state);
+		this.attachReadingListeners(state);
 		this.renderPendingSources(state);
 		this.setSidebarOpen(state, this.getBoolPref("sidebarOpen", false));
-		this.refreshSessions(state).catch((e) => {
-			Zotero.logError(e);
-			this.setStatus(state, `初始化会话失败：${e.message || e}`, true);
-		});
 		window.ZoteroCopilot = this;
 	},
 
@@ -133,11 +142,13 @@ ZoteroCopilot = {
 		state.disposed = true;
 		if (state.isSending) this.handleStopGeneration(state);
 		try {
+			this.detachReadingListeners(state);
 			this.detachViewListeners(state);
 			state.toolbarSeparator?.remove();
 			state.toolbarButton?.remove();
 			state.panel?.remove();
 			state.splitter?.remove();
+			state.doc.getElementById("zotero-copilot-style")?.remove();
 			if (window.ZoteroCopilot === this) {
 				delete window.ZoteroCopilot;
 			}
@@ -168,11 +179,10 @@ ZoteroCopilot = {
 	ensureDocumentStyle(doc) {
 		this.ensureKatexRuntime(doc);
 		this.ensureKatexAssets(doc);
-		if (doc.getElementById("zotero-copilot-style")) return;
-		let style = doc.createElementNS(this.HTML_NS, "style");
+		let style = doc.getElementById("zotero-copilot-style") || doc.createElementNS(this.HTML_NS, "style");
 		style.id = "zotero-copilot-style";
 		style.textContent = this.getViewCSS();
-		doc.documentElement.appendChild(style);
+		if (!style.isConnected) doc.documentElement.appendChild(style);
 	},
 
 	ensureKatexAssets(doc) {
@@ -314,54 +324,61 @@ ZoteroCopilot = {
 
 	buildViewUI(doc) {
 		let root = this.html(doc, "div", { className: "zc-pane-root" });
+		const readingUI = this.buildReadingUI(doc);
 
 		let header = this.html(doc, "div", { className: "zc-pane-header" });
 		let sessionRow = this.html(doc, "div", { className: "zc-pane-session-row" });
 		let profileSettingsButton = this.html(doc, "button", {
 			className: "zc-btn zc-btn-ghost zc-icon-button zc-profile-settings-button",
 			type: "button",
-			title: "打开供应商、模型和系统提示词设置",
-			"aria-label": "打开供应商、模型和系统提示词设置"
+			title: "打开 Copilot 设置",
+			"aria-label": "打开 Copilot 设置"
 		});
-		sessionRow.appendChild(profileSettingsButton);
 		let sessionSelect = this.html(doc, "select", {
 			className: "zc-session-select",
-			title: "选择会话"
+			title: "选择会话",
+			"aria-label": "选择会话"
 		});
 		sessionRow.appendChild(sessionSelect);
-		let actionsRow = this.html(doc, "div", { className: "zc-pane-actions" });
-		let manageGroup = this.html(doc, "div", { className: "zc-pane-actions-group" });
+		sessionRow.appendChild(readingUI.readingDocumentLabel);
+		const sessionActions = this.html(doc, "div", { className: "zc-session-actions" });
+		const sessionSettingsButton = this.html(doc, "button", {
+			className: "zc-btn zc-btn-ghost zc-icon-button zc-session-settings-button", type: "button",
+			title: "会话设置", "aria-label": "会话设置", "aria-expanded": "false", "aria-controls": "zc-session-actions-menu"
+		});
+		sessionSettingsButton.appendChild(this.createButtonGlyph(doc, "more"));
+		const sessionActionsMenu = this.html(doc, "div", {
+			id: "zc-session-actions-menu", className: "zc-session-actions-menu", role: "group", "aria-label": "会话操作", hidden: "hidden"
+		});
 		let renameButton = this.html(doc, "button", {
 			className: "zc-btn zc-btn-ghost",
 			type: "button",
-			textContent: "Rename"
+			textContent: "重命名"
 		});
 		let newChatButton = this.html(doc, "button", {
-			className: "zc-btn zc-btn-ghost",
-			type: "button",
-			textContent: "New Chat"
+			className: "zc-btn zc-btn-ghost zc-icon-button zc-new-chat-button",
+			type: "button", title: "新建会话", "aria-label": "新建会话"
 		});
+		newChatButton.appendChild(this.createButtonGlyph(doc, "plus"));
 		let deleteButton = this.html(doc, "button", {
 			className: "zc-btn zc-btn-ghost zc-btn-danger",
 			type: "button",
-			textContent: "Delete"
+			textContent: "删除会话"
 		});
 		let copyConversationButton = this.html(doc, "button", {
 			className: "zc-btn zc-btn-ghost",
 			type: "button",
-			textContent: "Duplicate"
+			textContent: "复制会话"
 		});
-		manageGroup.appendChild(renameButton);
-		manageGroup.appendChild(copyConversationButton);
-		manageGroup.appendChild(deleteButton);
-		actionsRow.appendChild(manageGroup);
-		actionsRow.appendChild(newChatButton);
-		header.appendChild(sessionRow);
-		header.appendChild(actionsRow);
+		sessionActionsMenu.append(renameButton, copyConversationButton, deleteButton);
+		sessionActions.append(sessionSettingsButton, sessionActionsMenu);
+		sessionRow.append(newChatButton, sessionActions);
+		const modeBar = this.html(doc, "div", { className: "zc-mode-bar" });
+		modeBar.append(profileSettingsButton, readingUI.modeRow);
+		header.append(modeBar, sessionRow);
 		root.appendChild(header);
 
-		let status = this.html(doc, "div", { className: "zc-status" });
-		root.appendChild(status);
+		root.appendChild(readingUI.readingManager);
 
 		let messagesWrap = this.html(doc, "div", { className: "zc-messages-wrap" });
 		let emptyState = this.html(doc, "div", {
@@ -380,7 +397,9 @@ ZoteroCopilot = {
 		root.appendChild(composerResizeBar);
 
 		let composer = this.html(doc, "div", { className: "zc-composer" });
-		let composerSources = this.html(doc, "div", { className: "zc-source-list zc-composer-sources" });
+		let composerSources = this.buildSourceList(doc, "zc-composer-sources");
+		composerSources.hidden = true;
+		let composerSourceChips = composerSources.firstElementChild;
 		let composerProfileRow = this.html(doc, "div", { className: "zc-composer-profile-row" });
 		let inputWrap = this.html(doc, "div", { className: "zc-input-wrap" });
 		let input = this.html(doc, "textarea", {
@@ -525,7 +544,8 @@ ZoteroCopilot = {
 			title: "添加 PDF 上下文",
 			"aria-label": "添加 PDF 上下文"
 		});
-		let contextButtonGlyph = this.createPlusIcon(doc);
+		let contextButtonGlyph = this.createButtonGlyph(doc, "plus");
+		contextButtonGlyph.setAttribute("class", "zc-context-button-glyph");
 		contextButton.appendChild(contextButtonGlyph);
 		let contextMenu = this.html(doc, "div", {
 			className: "zc-context-menu",
@@ -565,7 +585,7 @@ ZoteroCopilot = {
 			textContent: "Stop"
 		});
 		let composerSubmit = this.html(doc, "div", { className: "zc-composer-submit" });
-		let composerSecondaryActions = this.html(doc, "div", { className: "zc-composer-secondary-actions" });
+		let composerSecondaryActions = this.html(doc, "div", { className: "zc-composer-secondary-actions", hidden: "hidden" });
 		let sendButton = this.html(doc, "button", {
 			className: "zc-btn zc-btn-primary",
 			type: "button",
@@ -584,6 +604,8 @@ ZoteroCopilot = {
 		composerFooter.appendChild(toolButtonWrap);
 		composerFooter.appendChild(contextButtonWrap);
 		composerSubmit.appendChild(composerSecondaryActions);
+		const status = this.html(doc, "div", { className: "zc-status", role: "status" });
+		composerSubmit.appendChild(status);
 		composerSubmit.appendChild(sendButton);
 		composerFooter.appendChild(composerSubmit);
 		composer.appendChild(composerSources);
@@ -593,7 +615,12 @@ ZoteroCopilot = {
 		root.appendChild(composer);
 
 		return {
+			...readingUI,
 			root,
+			sessionRow,
+			sessionActions,
+			sessionSettingsButton,
+			sessionActionsMenu,
 			messagesWrap,
 			sessionSelect,
 			renameButton,
@@ -605,6 +632,7 @@ ZoteroCopilot = {
 			messages,
 			composerResizeBar,
 			composerSources,
+			composerSourceChips,
 			configButtonWrap,
 			configButton,
 			configButtonGlyph,
@@ -633,6 +661,7 @@ ZoteroCopilot = {
 			cancelEditButton,
 			regenerateButton,
 			stopButton,
+			composerSubmit,
 			composerSecondaryActions,
 			composer,
 			sendButton,
@@ -650,12 +679,31 @@ ZoteroCopilot = {
 
 		state.onNewChatClick = () => this.handleNewChat(state).catch((e) => this.handleStateError(state, "新建会话失败", e));
 		state.newChatButton.addEventListener("click", state.onNewChatClick);
-		state.onRenameClick = () => this.handleRenameCurrentSession(state).catch((e) => this.handleStateError(state, "重命名会话失败", e));
+		const runSessionAction = (action, message) => () => {
+			this.setSessionActionsOpen(state, false);
+			state.sessionSettingsButton.focus();
+			action.call(this, state).catch(error => this.handleStateError(state, message, error));
+		};
+		state.onRenameClick = runSessionAction(this.handleRenameCurrentSession, "重命名会话失败");
 		state.renameButton.addEventListener("click", state.onRenameClick);
-		state.onCopyConversationClick = () => this.handleCloneCurrentSession(state).catch((e) => this.handleStateError(state, "复制会话失败", e));
+		state.onCopyConversationClick = runSessionAction(this.handleCloneCurrentSession, "复制会话失败");
 		state.copyConversationButton.addEventListener("click", state.onCopyConversationClick);
-		state.onDeleteClick = () => this.handleDeleteCurrentSession(state).catch((e) => this.handleStateError(state, "删除会话失败", e));
+		state.onDeleteClick = runSessionAction(this.handleDeleteCurrentSession, "删除会话失败");
 		state.deleteButton.addEventListener("click", state.onDeleteClick);
+		state.onSessionSettingsClick = () => this.setSessionActionsOpen(state, state.sessionActionsMenu.hidden);
+		state.sessionSettingsButton.addEventListener("click", state.onSessionSettingsClick);
+		state.onSessionActionsKeyDown = event => {
+			if (event.key !== "Escape" || state.sessionActionsMenu.hidden) return;
+			event.preventDefault();
+			event.stopPropagation();
+			this.setSessionActionsOpen(state, false);
+			state.sessionSettingsButton.focus();
+		};
+		state.sessionActions.addEventListener("keydown", state.onSessionActionsKeyDown);
+		state.onSessionActionsFocusOut = event => {
+			if (!state.sessionActions.contains(event.relatedTarget)) this.setSessionActionsOpen(state, false);
+		};
+		state.sessionActions.addEventListener("focusout", state.onSessionActionsFocusOut);
 
 		state.onSessionSelectChange = (event) => {
 			let control = event.currentTarget || event.target || state.sessionSelect;
@@ -829,6 +877,19 @@ ZoteroCopilot = {
 			}, state.window);
 		};
 		state.composerSources.addEventListener("click", state.onComposerSourcesClick);
+		let sidebarWidth, messagesWidth;
+		state.sourceListResizeObserver = new state.window.ResizeObserver(() => {
+			if (sidebarWidth !== state.root.clientWidth) {
+				sidebarWidth = state.root.clientWidth;
+				this.layoutSourceList(state.composerSources);
+			}
+			if (messagesWidth !== state.messages.clientWidth) {
+				messagesWidth = state.messages.clientWidth;
+				for (let list of state.messages.querySelectorAll(".zc-source-list")) this.layoutSourceList(list);
+			}
+		});
+		state.sourceListResizeObserver.observe(state.root);
+		state.sourceListResizeObserver.observe(state.messages);
 
 		state.onDragEnter = (event) => {
 			if (!this.canAcceptDrop(state.window, event, { allowSelectionFallback: true })) return;
@@ -862,6 +923,7 @@ ZoteroCopilot = {
 		};
 		state.window.addEventListener("focus", state.onWindowFocus, true);
 		state.onDocumentClick = (event) => {
+			if (!state.sessionActions.contains(event.target)) this.setSessionActionsOpen(state, false);
 			if (!this.isEventInside(event, ".zc-context-button-wrap")) {
 				this.hideContextMenu(state);
 			}
@@ -893,6 +955,9 @@ ZoteroCopilot = {
 	detachViewListeners(state) {
 		this.unbindToolbarToggleButton(state, state.toolbarButton);
 		state.newChatButton?.removeEventListener("click", state.onNewChatClick);
+		state.sessionSettingsButton?.removeEventListener("click", state.onSessionSettingsClick);
+		state.sessionActions?.removeEventListener("keydown", state.onSessionActionsKeyDown);
+		state.sessionActions?.removeEventListener("focusout", state.onSessionActionsFocusOut);
 		state.renameButton?.removeEventListener("click", state.onRenameClick);
 		state.copyConversationButton?.removeEventListener("click", state.onCopyConversationClick);
 		state.deleteButton?.removeEventListener("click", state.onDeleteClick);
@@ -927,6 +992,7 @@ ZoteroCopilot = {
 		state.messages?.removeEventListener("copy", state.onMessagesCopy);
 		state.doc?.removeEventListener("copy", state.onDocumentCopy, true);
 		state.composerSources?.removeEventListener("click", state.onComposerSourcesClick);
+		state.sourceListResizeObserver?.disconnect();
 		state.window?.removeEventListener("focus", state.onWindowFocus, true);
 		state.doc?.removeEventListener("click", state.onDocumentClick);
 		state.window?.removeEventListener("blur", state.onWindowBlur, true);
@@ -970,6 +1036,7 @@ ZoteroCopilot = {
 
 	setSidebarOpen(state, isOpen) {
 		state.isOpen = !!isOpen;
+		if (!state.isOpen) this.setSessionActionsOpen(state, false);
 		this.setBoolPref("sidebarOpen", state.isOpen);
 		state.panel.hidden = !state.isOpen;
 		state.splitter.hidden = !state.isOpen;
@@ -982,12 +1049,20 @@ ZoteroCopilot = {
 			state.splitter.style.display = state.isOpen ? "" : "none";
 		}
 		this.updateToolbarButtons(state);
+		this.watchReadingSelection(state);
 		if (state.isOpen) {
 			this.refreshCurrentItemFromSelection(state);
 			this.renderProfileMenu(state);
 			this.renderSessionMenu(state);
 			this.updateContextButtonVisibility(state);
 			this.setComposerInputHeight(state, state.input?.offsetHeight || 96);
+			if (state.sessionMode === "reading") this.followReadingSelection(state);
+			if (state.sessionMode === "manager") {
+				this.refreshReadingManager(state).catch(error => this.handleStateError(state, "加载阅读笔记失败", error));
+			}
+			if (!state.sessionsReady && state.sessionMode === "independent") {
+				this.refreshSessions(state).catch(error => this.handleStateError(state, "初始化会话失败", error));
+			}
 		}
 	},
 
@@ -1294,6 +1369,7 @@ ZoteroCopilot = {
 
 	setStatus(state, message, isError = false) {
 		state.status.textContent = message || "";
+		state.status.title = state.status.textContent;
 		state.status.classList.toggle("is-error", !!isError);
 	},
 
@@ -1302,12 +1378,14 @@ ZoteroCopilot = {
 		let isEditingUser = isEditing && state.editTargetRole === "user";
 		state.sendLabel.textContent = isEditing ? "Save" : "Send";
 		state.sendButton.setAttribute("title", isEditing ? "保存当前消息修改" : "发送");
-		state.sessionSelect.disabled = !!state.isSending;
+		state.sessionSelect.disabled = !!(state.isSending || state.preparingTurn);
+		this.updateReadingControls?.(state);
 		state.cancelEditButton.style.display = isEditing ? "" : "none";
 		state.regenerateButton.style.display = isEditingUser ? "" : "none";
 		state.regenerateButton.disabled = !isEditingUser;
 		state.stopButton.style.display = state.isSending ? "" : "none";
 		state.stopButton.disabled = !state.isSending;
+		state.composerSecondaryActions.hidden = !isEditing && !state.isSending;
 	},
 
 	inputFocus(state) {
@@ -1357,14 +1435,17 @@ ZoteroCopilot = {
 				this.cancelStreamingRender(state, active.streaming?.reasoningRender);
 				active.streaming?.node?.remove();
 				let message = active.streaming?.message;
+				let change = null;
 				if (message && (message.reasoning || message.content)
 					&& !active.session.data.messages.some((entry) => entry.messageID === message.messageID)) {
 					message.stopped = true;
 					message.stoppedAt = new Date().toISOString();
 					active.session.data.messages.push(message);
+					change = { from: active.session.data.messages.length - 1 };
 				}
 				active.session.data.updatedAt = new Date().toISOString();
-				await this.saveSession(active.session);
+				await this.saveSession(active.session, change);
+				this.rememberIndependentSession(state, active.session);
 				if (state.activeRequestID === active.requestID) {
 					this.renderCurrentSession(state);
 					this.setStatus(state, "已停止生成");
@@ -1392,6 +1473,7 @@ ZoteroCopilot = {
 		state.sendButton.disabled = false;
 		state.input.disabled = false;
 		this.updateSendButton(state);
+		this.followReadingSelection?.(state);
 	},
 
 	jumpToSourceRef(sourceRef, window) {
@@ -1420,9 +1502,12 @@ ZoteroCopilot = {
 		return el;
 	},
 
-	createPlusIcon(doc) {
+	createButtonGlyph(doc, glyph) {
+		const paths = {
+			plus: "M9.25 4.25a.75.75 0 0 1 1.5 0v5h5a.75.75 0 0 1 0 1.5h-5v5a.75.75 0 0 1-1.5 0v-5h-5a.75.75 0 0 1 0-1.5h5v-5Z",
+			more: "M5 8.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0 -3 M10 8.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0 -3 M15 8.5a1.5 1.5 0 1 0 0 3a1.5 1.5 0 1 0 0 -3"
+		};
 		let svg = doc.createElementNS(this.SVG_NS, "svg");
-		svg.setAttribute("class", "zc-context-button-glyph");
 		svg.setAttribute("viewBox", "0 0 20 20");
 		svg.setAttribute("width", "14");
 		svg.setAttribute("height", "14");
@@ -1431,7 +1516,7 @@ ZoteroCopilot = {
 		svg.setAttribute("aria-hidden", "true");
 		let path = doc.createElementNS(this.SVG_NS, "path");
 		path.setAttribute("fill", "currentColor");
-		path.setAttribute("d", "M9.25 4.25a.75.75 0 0 1 1.5 0v5h5a.75.75 0 0 1 0 1.5h-5v5a.75.75 0 0 1-1.5 0v-5h-5a.75.75 0 0 1 0-1.5h5v-5Z");
+		path.setAttribute("d", paths[glyph]);
 		svg.appendChild(path);
 		return svg;
 	},
@@ -3185,13 +3270,30 @@ ZoteroCopilot = {
 					--zc-shadow: none;
 				}
 			}
-			.zc-pane-header, .zc-pane-actions, .zc-pane-session-row, .zc-composer-profile-row, .zc-composer-footer, .zc-composer-submit, .zc-composer-secondary-actions, .zc-message-top, .zc-message-actions, .zc-input-wrap { display:flex; align-items:center; gap:8px; }
-			.zc-pane-header, .zc-status, .zc-composer { margin-bottom:8px; }
-			.zc-pane-header { flex-direction:column; align-items:stretch; gap:8px; }
-			.zc-pane-session-row, .zc-pane-actions, .zc-composer-footer, .zc-pane-actions-group { align-items: center; }
-			.zc-pane-session-row { width:100%; min-width:0; }
-			.zc-pane-actions { width:100%; justify-content:space-between; flex-wrap:wrap; }
-			.zc-pane-actions-group { display:flex; gap:8px; flex-wrap:wrap; }
+			.zc-pane-header, .zc-pane-session-row, .zc-composer-profile-row, .zc-composer-footer, .zc-composer-submit, .zc-composer-secondary-actions, .zc-message-top, .zc-message-actions, .zc-input-wrap { display:flex; align-items:center; gap:8px; }
+			.zc-pane-header { flex-direction:column; align-items:stretch; gap:8px; margin-bottom:8px; }
+			.zc-pane-root [hidden] { display:none !important; }
+			.zc-reading-controls, .zc-reading-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+			.zc-mode-bar { display:flex; align-items:center; gap:5px; }
+			.zc-mode-row { flex:1; min-width:0; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; }
+			.zc-mode-row .zc-btn { padding:4px 3px; min-height:26px; }
+			.zc-mode-row .zc-btn[aria-pressed="true"] { background:var(--zc-surface-strong); border-color:var(--zc-user-border); }
+			.zc-reading-document, .zc-reading-title { color:var(--zc-text); font-weight:600; overflow-wrap:anywhere; }
+			.zc-reading-document { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+			.zc-reading-manager { display:flex; flex:1 1 auto; flex-direction:column; gap:10px; min-height:0; }
+			.zc-reading-controls input { min-width:100px; flex:1; }
+			.zc-reading-controls input, .zc-reading-controls select { border:1px solid var(--zc-border); border-radius:6px; padding:5px 7px; background:var(--zc-surface); color:var(--zc-text); }
+			.zc-reading-list { min-height:0; flex:1 1 auto; overflow:auto; list-style:none; margin:0; padding:0; }
+			.zc-reading-note { display:grid; gap:5px; padding:9px 2px; border-bottom:1px solid var(--zc-border); }
+			.zc-reading-meta { color:var(--zc-muted); font-size:11px; }
+			.zc-reading-source { flex:none; max-width:100%; white-space:nowrap; }
+			.zc-earlier-messages { display:block; margin:0 auto 10px; }
+			.zc-pane-session-row { width:100%; min-width:0; gap:5px; }
+			.zc-profile-settings-button, .zc-new-chat-button, .zc-session-settings-button { position:relative; appearance:none; box-sizing:border-box; flex:none; width:28px; height:28px; padding:0; }
+			.zc-profile-settings-button::before, .zc-new-chat-button svg, .zc-session-settings-button svg { position:absolute; inset:0; margin:auto; display:block; width:14px; height:14px; pointer-events:none; }
+			.zc-session-actions { position:relative; flex:none; }
+			.zc-session-actions-menu { position:absolute; inset-block-start:calc(100% + 4px); inset-inline-end:0; z-index:8; display:grid; gap:2px; min-width:110px; padding:4px; border:1px solid var(--zc-border); border-radius:9px; background:var(--zc-bg-1); box-shadow:0 6px 18px rgba(0,0,0,.18); }
+			.zc-session-actions-menu .zc-btn { text-align:start; border-color:transparent; white-space:nowrap; }
 			.zc-pane-subtitle, .zc-helper { display:none; }
 			.zc-btn { border:1px solid var(--zc-border); border-radius:6px; padding:5px 10px; cursor:pointer; background:var(--zc-surface); color:var(--zc-text); font:600 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; transition:background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease, transform 100ms ease; }
 			.zc-btn:hover { background:color-mix(in srgb, var(--zc-surface-strong) 88%, rgba(64,101,161,0.10)); border-color:color-mix(in srgb, var(--zc-user-border) 78%, var(--zc-border)); box-shadow:0 0 0 1px color-mix(in srgb, var(--zc-user-border) 34%, transparent), 0 3px 10px rgba(0,0,0,0.08); }
@@ -3205,7 +3307,7 @@ ZoteroCopilot = {
 			.zc-btn-danger:active { background: rgba(179,81,81,0.16); box-shadow: inset 0 1px 2px rgba(0,0,0,0.12); }
 			.zc-btn:disabled { opacity:0.6; cursor:not-allowed; }
 			.zc-btn:disabled:hover, .zc-btn:disabled:active { transform:none; box-shadow:none; background:var(--zc-surface); border-color:var(--zc-border); }
-			.zc-session-select { flex:1 1 auto; width:100%; min-width:0; min-height:28px; box-sizing:border-box; border:1px solid var(--zc-border); border-radius:14px; padding:2px 28px 2px 10px; background-color:var(--zc-surface); color:var(--zc-text); font:600 12px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; appearance:auto; -moz-appearance:menulist; background-image:none; }
+			.zc-session-select { flex:1 1 0; min-width:0; min-height:28px; box-sizing:border-box; border:1px solid var(--zc-border); border-radius:14px; padding:2px 8px 2px 10px; background-color:var(--zc-surface); color:var(--zc-text); font:600 12px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; appearance:auto; -moz-appearance:menulist; background-image:none; text-overflow:ellipsis; }
 			.zc-session-select:hover { border-color:var(--zc-user-border); background:var(--zc-surface-strong); }
 			.zc-session-select:focus { outline:none; border-color:var(--zc-user-border); box-shadow: 0 0 0 1px color-mix(in srgb, var(--zc-user-border) 55%, transparent); }
 			.zc-profile-controls, .zc-prompt-controls { display:flex; flex-direction:row; align-items:center; gap:8px; min-width:0; width:auto; max-width:100%; }
@@ -3213,12 +3315,18 @@ ZoteroCopilot = {
 			.zc-profile-select, .zc-prompt-select { flex:0 1 180px; width:180px; max-width:180px; min-width:120px; min-height:28px; box-sizing:border-box; border:1px solid var(--zc-border); border-radius:14px; padding:2px 28px 2px 10px; background-color:var(--zc-surface); color:var(--zc-text); font:600 12px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; appearance:auto; -moz-appearance:menulist; background-image:none; }
 			.zc-profile-select:hover, .zc-prompt-select:hover { border-color:var(--zc-user-border); background:var(--zc-surface-strong); }
 			.zc-profile-select:focus, .zc-prompt-select:focus { outline:none; border-color:var(--zc-user-border); box-shadow: 0 0 0 1px color-mix(in srgb, var(--zc-user-border) 55%, transparent); }
-			.zc-profile-settings-button { min-height:28px; width:28px; min-width:28px; padding:0; font-size:11px; flex:0 0 auto; position:relative; }
 			.zc-profile-settings-button::before { content:""; display:block; width:14px; height:14px; margin:auto; background-color:currentColor; -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.14 7.14 0 0 0-1.63-.94l-.36-2.54A.5.5 0 0 0 13.9 2h-3.8a.5.5 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.54-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.48a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.6.22l2.39-.96c.51.4 1.05.72 1.63.94l.36 2.54c.04.24.25.42.49.42h3.8c.24 0 .45-.18.49-.42l.36-2.54c.58-.23 1.12-.54 1.63-.94l2.39.96c.22.09.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.5A3.5 3.5 0 1 1 12 8a3.5 3.5 0 0 1 0 7.5Z'/%3E%3C/svg%3E"); mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' d='M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.14 7.14 0 0 0-1.63-.94l-.36-2.54A.5.5 0 0 0 13.9 2h-3.8a.5.5 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.54-1.63.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.48a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.6.22l2.39-.96c.51.4 1.05.72 1.63.94l.36 2.54c.04.24.25.42.49.42h3.8c.24 0 .45-.18.49-.42l.36-2.54c.58-.23 1.12-.54 1.63-.94l2.39.96c.22.09.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.5A3.5 3.5 0 1 1 12 8a3.5 3.5 0 0 1 0 7.5Z'/%3E%3C/svg%3E"); -webkit-mask-repeat:no-repeat; mask-repeat:no-repeat; -webkit-mask-position:center; mask-position:center; -webkit-mask-size:14px 14px; mask-size:14px 14px; }
 			.zc-input { width:100%; box-sizing:border-box; border:1px solid var(--zc-border); border-radius:6px; background:var(--zc-surface-strong); color:var(--zc-text); }
-			.zc-source-list { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
-			.zc-composer-sources { min-height: 0; }
-			.zc-chip { display:inline-flex; align-items:center; gap:6px; max-width:100%; padding:4px 8px; border-radius:999px; background:var(--zc-chip); border: 1px solid var(--zc-soft-border); font-size:12px; transition:background 120ms ease, border-color 120ms ease, transform 120ms ease, box-shadow 120ms ease; }
+			.zc-source-list { display:flex; align-items:flex-start; gap:6px; min-width:0; position:relative; }
+			.zc-composer-sources { margin-bottom:8px; }
+			.zc-source-chips { display:flex; flex:1 1 auto; flex-wrap:nowrap; gap:6px; min-width:0; overflow:hidden; }
+			.zc-source-more { display:inline-flex; align-items:center; flex:none; gap:6px; padding:4px 9px; border-radius:999px; border-color:var(--zc-user-border); background:var(--zc-chip); white-space:nowrap; font-variant-numeric:tabular-nums; }
+			.zc-source-more::after { content:""; width:5px; height:5px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:translateY(-1px) rotate(45deg); }
+			.zc-source-more[aria-expanded="true"]::after { transform:translateY(1px) rotate(225deg); }
+			.zc-source-list[hidden], .zc-source-list [hidden] { display:none; }
+			.zc-source-list.is-measuring > .zc-source-more { position:absolute; }
+			.zc-source-list.is-expanded:not(.is-measuring) > .zc-source-chips { flex-wrap:wrap; align-content:flex-start; max-height:8rem; overflow-y:auto; }
+			.zc-chip { display:inline-flex; flex:none; align-items:center; gap:6px; box-sizing:border-box; max-width:100%; padding:4px 8px; border-radius:999px; background:var(--zc-chip); border: 1px solid var(--zc-soft-border); font-size:12px; transition:background 120ms ease, border-color 120ms ease, transform 120ms ease, box-shadow 120ms ease; }
 			.zc-source-jump { cursor:pointer; }
 			.zc-source-jump:hover { background:color-mix(in srgb, var(--zc-chip) 62%, var(--zc-surface-strong)); border-color:var(--zc-user-border); box-shadow: 0 0 0 1px color-mix(in srgb, var(--zc-user-border) 50%, transparent), 0 3px 8px rgba(0,0,0,0.08); }
 			.zc-source-jump:active { transform:translateY(1px) scale(0.985); background:color-mix(in srgb, var(--zc-chip) 78%, var(--zc-surface-strong)); box-shadow: inset 0 1px 2px rgba(0,0,0,0.12); }
@@ -3226,7 +3334,10 @@ ZoteroCopilot = {
 			.zc-chip-remove { display:inline-grid; place-items:center; width:16px; height:16px; min-width:16px; border:0; background:transparent; padding:0; margin-left:2px; font-size:11px; font-weight:700; line-height:1; cursor:pointer; color:var(--zc-subtle); border-radius:999px; transition:background 120ms ease, color 120ms ease, transform 120ms ease, box-shadow 120ms ease; }
 			.zc-chip-remove:hover { background:color-mix(in srgb, var(--zc-surface-strong) 78%, rgba(64,101,161,0.12)); color:var(--zc-text); box-shadow: 0 0 0 1px color-mix(in srgb, var(--zc-user-border) 50%, transparent), 0 2px 6px rgba(0,0,0,0.08); }
 			.zc-chip-remove:active { transform:translateY(1px) scale(0.9); background:color-mix(in srgb, var(--zc-surface) 82%, rgba(64,101,161,0.18)); box-shadow: inset 0 1px 2px rgba(0,0,0,0.12); }
-			.zc-status { min-height:18px; font-size:12px; color:var(--zc-subtle); }
+			.zc-status { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; line-height:1.4; color:var(--zc-subtle); }
+			.zc-composer-submit > .zc-status { flex:1 1 0; text-align:center; }
+			.zc-pane-root > .zc-status { flex:none; }
+			.zc-pane-root > .zc-status:not(:empty) { margin-top:4px; }
 			.zc-status.is-error { color:#b91c1c; }
 			.zc-messages-wrap { flex:1 1 auto; min-height:180px; min-width:0; position:relative; overflow-x:hidden; }
 			.zc-empty-state, .zc-messages { height:100%; box-sizing:border-box; border-radius:8px; background:var(--zc-surface); border:1px solid var(--zc-soft-border); box-shadow:none; }
@@ -3246,7 +3357,6 @@ ZoteroCopilot = {
 			.zc-message-action:active { transform:translateY(1px) scale(0.93); background:color-mix(in srgb, var(--zc-surface) 78%, rgba(64,101,161,0.16)); box-shadow: inset 0 1px 2px rgba(0,0,0,0.12); }
 			.zc-message-action.is-active { color:var(--zc-text); background:color-mix(in srgb, var(--zc-surface-strong) 76%, rgba(64,101,161,0.18)); border-color:color-mix(in srgb, var(--zc-user-border) 68%, var(--zc-soft-border)); box-shadow:inset 0 1px 2px rgba(0,0,0,0.12), 0 0 0 1px color-mix(in srgb, var(--zc-user-border) 24%, transparent); }
 			.zc-message-action.is-active:hover { background:color-mix(in srgb, var(--zc-surface-strong) 72%, rgba(64,101,161,0.22)); border-color:color-mix(in srgb, var(--zc-user-border) 74%, var(--zc-soft-border)); }
-			.zc-message-sources { display:flex; flex-wrap:wrap; gap:6px; }
 			.zc-message-reasoning { border:1px solid var(--zc-soft-border); border-radius:6px; padding:6px 8px; background:var(--zc-surface); overflow:visible; }
 			.zc-message-reasoning-summary { cursor:pointer; color:var(--zc-subtle); }
 			.zc-message-reasoning-body { margin-top:6px; color:var(--zc-subtle); font-size:12px; min-height:0; overflow:visible; }
@@ -3327,7 +3437,7 @@ ZoteroCopilot = {
 			.zc-composer-profile-row { justify-content:space-between; width:100%; min-width:0; margin-bottom:6px; }
 			.zc-composer-footer { justify-content:space-between; align-items:center; gap:8px; flex-wrap:nowrap; min-width:0; margin-top:8px; }
 			.zc-composer-submit { flex:1 1 auto; min-width:0; justify-content:flex-end; flex-wrap:nowrap; }
-			.zc-composer-secondary-actions { flex:1 1 auto; min-width:0; justify-content:flex-end; flex-wrap:wrap; }
+			.zc-composer-secondary-actions { flex:0 1 auto; min-width:0; justify-content:flex-end; flex-wrap:wrap; }
 			.zc-composer-submit > .zc-btn-primary { flex:0 0 auto; min-height:28px; }
 			.zc-send-label { display:inline-block; min-width:72px; text-align:center; }
 			@keyframes zc-fade-in { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:translateY(0); } }
@@ -3335,54 +3445,109 @@ ZoteroCopilot = {
 	},
 
 	async refreshSessions(state, { targetSessionID = null, requestID = null } = {}) {
-		let sessions = await this.getAllSessions();
-		if (state.disposed || (requestID && state.activeRequestID !== requestID)) return;
-		if (!sessions.length) sessions = [await this.createSession()];
-		if (state.disposed || (requestID && state.activeRequestID !== requestID)) return;
-		state.sessions = sessions;
-		let sessionID = targetSessionID || state.currentSession?.data?.sessionID || state.sessions[0]?.data?.sessionID || null;
-		await this.switchToSession(state, sessionID);
-	},
-
-	async switchToSession(state, sessionID) {
-		let session = state.sessions.find((entry) => entry.data.sessionID === sessionID) || state.sessions[0] || null;
-		if (!session) return;
-		let previousSessionID = state.currentSession?.data?.sessionID || null;
-		if (state.isSending && session.data.sessionID !== state.currentSession?.data?.sessionID) {
-			this.setStatus(state, "生成过程中暂不允许切换会话", true);
+		if (state.sessionMode === "reading") {
+			if (state.currentSession?.data.sessionID === targetSessionID) this.renderCurrentSession(state);
 			return;
 		}
-		if (session.data.sessionID !== state.currentSession?.data?.sessionID) {
-			state.editTargetMessageID = null;
-			state.editTargetRole = null;
-			state.pendingSourceRefs = [];
-			state.rawMarkdownMessageIDs?.clear?.();
-			state.input.value = "";
-			this.renderPendingSources(state);
+		const load = state.sessionLoad = {};
+		this.updateReadingControls?.(state);
+		try {
+			const sessions = await this.getAllSessions();
+			if (state.disposed || load !== state.sessionLoad || (requestID && state.activeRequestID !== requestID)) return;
+			if (state.sessionMode === "reading") return;
+			state.sessions = sessions;
+			state.sessionsReady = true;
+			if (state.sessionMode === "manager") return;
+			const sessionID = targetSessionID || state.independentSessionID || state.currentSession?.data?.sessionID;
+			await this.switchToSession(state, sessionID, requestID);
 		}
+		finally {
+			if (state.sessionLoad === load) {
+				state.sessionLoad = null;
+				if (!state.disposed) this.updateReadingControls?.(state);
+			}
+		}
+	},
+
+	async switchToSession(state, sessionID, requestID = null) {
+		const selection = state.sessionSelection = {};
+		const header = state.sessions.find(entry => entry.data.sessionID === sessionID) || state.sessions[0];
+		const current = state.currentSession;
+		if (state.isSending && header?.data.sessionID !== current?.data.sessionID) return;
+		let session = null;
+		if (header) {
+			const sameRevision = current?.data.sessionID === header.data.sessionID && current.revision === header.revision;
+			if (sameRevision) session = current;
+			else {
+				state.sessionReading = selection;
+				this.updateReadingControls?.(state);
+				try {
+					session = await this.loadStoredSession(header.data.sessionID);
+				}
+				finally {
+					if (state.sessionReading === selection) {
+						state.sessionReading = null;
+						if (!state.disposed) this.updateReadingControls?.(state);
+					}
+				}
+			}
+		}
+		if (state.disposed || selection !== state.sessionSelection || (requestID && state.activeRequestID !== requestID)
+			|| state.sessionMode === "reading" || state.sessionMode === "manager") return;
+		let previousSessionID = state.currentSession?.data?.sessionID || null;
+		if (session?.data.sessionID !== previousSessionID) this.resetSessionComposer(state);
 		state.currentSession = session;
+		state.independentSessionID = session?.data.sessionID || null;
 		this.renderCurrentSession(state);
-		this.setStatus(state, previousSessionID === session.data.sessionID ? `当前会话：${this.getSessionTitle(session.data)}` : `已切换到会话：${this.getSessionTitle(session.data)}`);
+	},
+
+	resetSessionComposer(state) {
+		state.visibleMessageCount = null;
+		state.editTargetMessageID = null;
+		state.editTargetRole = null;
+		state.pendingSourceRefs = [];
+		state.rawMarkdownMessageIDs?.clear?.();
+		state.input.value = "";
+		this.renderPendingSources(state);
 	},
 
 	renderCurrentSession(state) {
-		if (!state.currentSession) return;
-		state.sessionSelect.setAttribute("tooltiptext", `选择会话：${this.getSessionTitle(state.currentSession.data)}`);
 		this.updateSendButton(state);
 		this.renderSessionMenu(state);
 		this.renderProfileMenu(state);
 		this.renderPromptMenu(state);
-		this.renderMessages(state, state.currentSession.data.messages || []);
+		this.renderMessages(state, state.currentSession?.data.messages || []);
 		this.setStatus(state, "");
 	},
 
 	renderSessionMenu(state) {
 		let selectedSessionID = state.currentSession?.data?.sessionID || "";
+		state.sessionSelect.setAttribute("title", selectedSessionID ? this.getSessionTitle(state.currentSession.data) : "选择会话");
 		state.sessionSelect.textContent = "";
-		for (let session of state.sessions || []) {
+		const sessions = state.sessions || [];
+		if (!sessions.some(session => session.data.sessionID === selectedSessionID)) {
+			state.sessionSelect.appendChild(this.createSelectOption(state.doc, this.getSessionTitle(state.currentSession?.data), selectedSessionID));
+		}
+		for (let session of sessions) {
 			state.sessionSelect.appendChild(this.createSelectOption(state.doc, this.getSessionTitle(session.data), session.data.sessionID));
 		}
-		state.sessionSelect.value = selectedSessionID || state.sessionSelect.value || state.sessionSelect.options?.[0]?.value || "";
+		state.sessionSelect.value = selectedSessionID;
+	},
+
+	rememberIndependentSession(state, session) {
+		if (session.data.document || session.revision === null) return;
+		const sessions = state.sessions || [];
+		const { messages: _messages, ...data } = session.data;
+		if (!sessions.some(entry => entry.data.sessionID === data.sessionID)) {
+			state.sessions = [{ data, revision: session.revision }, ...sessions];
+		}
+		if (state.currentSession === session) state.independentSessionID = data.sessionID;
+	},
+
+	setSessionActionsOpen(state, open) {
+		const expanded = open && !state.sessionSettingsButton.disabled;
+		state.sessionActionsMenu.hidden = !expanded;
+		state.sessionSettingsButton.setAttribute("aria-expanded", String(expanded));
 	},
 
 	toggleSessionMenu(state) {
@@ -3560,26 +3725,67 @@ ZoteroCopilot = {
 
 	async handleCloneCurrentSession(state) {
 		let session = state.currentSession;
-		if (!session) return;
+		if (!session?.data.messages.length || session.revision === null || session.data.document || state.preparingTurn || this.changingSessionStorage) return;
 		if (state.isSending) {
 			this.setStatus(state, "生成过程中暂不允许复制会话", true);
 			return;
 		}
-		let cloned = {
-			store: session.store || await this.ensureConversationStore(),
-			item: session.item || null,
-			attachment: null,
-			data: this.cloneSessionData(session)
-		};
+		const cloned = { data: this.cloneSessionData(session), revision: null, sessionStorageGeneration: this.sessionStorageGeneration };
 		await this.saveSession(cloned);
 		await this.refreshSessions(state, { targetSessionID: cloned.data.sessionID });
 		this.setStatus(state, `已创建会话副本：${this.getSessionTitle(cloned.data)}`);
 	},
 
+	buildSourceList(doc, className) {
+		const list = this.html(doc, "div", { className: `zc-source-list ${className}` });
+		const chips = this.html(doc, "div", { className: "zc-source-chips" });
+		const more = this.html(doc, "button", {
+			className: "zc-btn zc-source-more", type: "button",
+			hidden: "hidden", "aria-expanded": "false"
+		});
+		more.addEventListener("click", () => {
+			more.setAttribute("aria-expanded", String(more.getAttribute("aria-expanded") !== "true"));
+			this.layoutSourceList(list);
+		});
+		list.append(chips, more);
+		return list;
+	},
+
+	layoutSourceList(list) {
+		const [chips, more] = list.children;
+		const count = chips.childElementCount;
+		if (!count) {
+			more.hidden = true;
+			more.setAttribute("aria-expanded", "false");
+			list.classList.remove("is-expanded");
+			return;
+		}
+		if (!list.clientWidth) return;
+		list.classList.add("is-measuring");
+		for (const chip of chips.children) chip.hidden = false;
+		const hasOverflow = chips.scrollWidth > chips.clientWidth;
+		const expanded = hasOverflow && more.getAttribute("aria-expanded") === "true";
+		more.hidden = !hasOverflow;
+		more.setAttribute("aria-expanded", String(expanded));
+		list.classList.remove("is-measuring");
+		list.classList.toggle("is-expanded", expanded);
+		if (!hasOverflow) return;
+		more.title = expanded ? "收起文献列表" : "展开已折叠的文献";
+		more.textContent = expanded ? "收起文献" : `还有 ${count} 条`;
+		if (expanded) return;
+		// Reserve space for the largest possible count before deciding which chips fit.
+		const { left, right } = chips.getBoundingClientRect();
+		const hiddenChips = Array.from(chips.children).filter(chip => {
+			const bounds = chip.getBoundingClientRect();
+			return bounds.left < left - 0.5 || bounds.right > right + 0.5;
+		});
+		for (const chip of hiddenChips) chip.hidden = true;
+		more.textContent = `还有 ${hiddenChips.length} 条`;
+	},
+
 	renderPendingSources(state) {
 		let sourceRefs = state.pendingSourceRefs || [];
-		state.composerSources.textContent = "";
-		state.composerSources.style.display = sourceRefs.length ? "flex" : "none";
+		state.composerSourceChips.textContent = "";
 		for (let sourceRef of sourceRefs) {
 			let chip = this.html(state.doc, "div", { className: "zc-chip zc-source-jump" });
 			chip.dataset.libraryId = String(sourceRef.libraryID || "");
@@ -3589,8 +3795,11 @@ ZoteroCopilot = {
 			let remove = this.html(state.doc, "button", { className: "zc-chip-remove", type: "button", textContent: "✕" });
 			remove.addEventListener("click", () => this.removePendingSource(state, sourceRef.sourceID));
 			chip.appendChild(remove);
-			state.composerSources.appendChild(chip);
+			state.composerSourceChips.appendChild(chip);
 		}
+		this.renderReadingSourceChip?.(state);
+		state.composerSources.hidden = !state.composerSourceChips.childElementCount;
+		this.layoutSourceList(state.composerSources);
 		this.updateSendButton(state);
 		this.setComposerInputHeight(state, state.input?.offsetHeight || 96);
 	},
@@ -3605,11 +3814,24 @@ ZoteroCopilot = {
 		}
 		state.emptyState.style.display = "none";
 		state.messages.classList.add("has-messages");
-		for (let message of messages) {
+		const count = state.visibleMessageCount || 40;
+		if (messages.length > count) {
+			const earlier = this.html(state.doc, "button", { type: "button", className: "zc-btn zc-btn-ghost zc-earlier-messages", textContent: "显示更早的消息" });
+			earlier.addEventListener("click", () => {
+				const oldHeight = state.messages.scrollHeight;
+				const oldScroll = state.messages.scrollTop;
+				state.visibleMessageCount = count + 40;
+				this.renderMessages(state, state.currentSession?.data.messages || [], { preserveScroll: true });
+				state.messages.scrollTop = oldScroll + state.messages.scrollHeight - oldHeight;
+			});
+			state.messages.appendChild(earlier);
+		}
+		for (let message of messages.slice(-count)) {
 			state.messages.appendChild(this.buildMessageNode(state.doc, message, {
 				isEditing: state.editTargetMessageID === message.messageID
 			}));
 		}
+		for (let list of state.messages.querySelectorAll(".zc-source-list")) this.layoutSourceList(list);
 		state.messages.scrollTop = preserveScroll ? previousScrollTop : state.messages.scrollHeight;
 	},
 
@@ -3653,14 +3875,14 @@ ZoteroCopilot = {
 		}
 		wrap.appendChild(top);
 		if (Array.isArray(message.sourceRefs) && message.sourceRefs.length) {
-			let sources = this.html(doc, "div", { className: "zc-message-sources" });
+			let sources = this.buildSourceList(doc, "zc-message-sources");
 			for (let sourceRef of message.sourceRefs) {
 				let chip = this.html(doc, "div", { className: "zc-chip zc-source-jump" });
 				chip.dataset.libraryId = String(sourceRef.libraryID || "");
 				chip.dataset.itemKey = String(sourceRef.itemKey || "");
 				chip.dataset.parentItemKey = String(sourceRef.parentItemKey || "");
 				chip.appendChild(this.html(doc, "span", { className: "zc-chip-label", textContent: sourceRef.label || sourceRef.itemKey || sourceRef.sourceID }));
-				sources.appendChild(chip);
+				sources.firstElementChild.appendChild(chip);
 			}
 			wrap.appendChild(sources);
 		}
@@ -3748,13 +3970,12 @@ ZoteroCopilot = {
 	},
 
 	async handleNewChat(state) {
-		let session = await this.createSession();
-		state.pendingSourceRefs = [];
-		state.editTargetMessageID = null;
-		state.editTargetRole = null;
-		this.renderPendingSources(state);
-		await this.refreshSessions(state, { targetSessionID: session.data.sessionID });
-		this.setStatus(state, "已新建会话");
+		if (state.isSending || state.preparingTurn || this.changingSessionStorage || state.sessionMode === "reading" || state.sessionMode === "manager") return;
+		state.sessionSelection = null;
+		state.currentSession = null;
+		state.independentSessionID = null;
+		this.resetSessionComposer(state);
+		this.renderCurrentSession(state);
 	},
 
 	canAcceptDrop(window, event, options = {}) {
@@ -3798,18 +4019,20 @@ ZoteroCopilot = {
 		await this.addPendingItemsToComposer(state, this.extractDroppedItems(state.window, event, { allowSelectionFallback: true }));
 	},
 
-	async addPendingItemsToComposer(state, items) {
+	async addPendingItemsToComposer(state, items, regularItemMode = this.getConversationRuntimeConfig(state).regularItemContextMode) {
 		if (!items.length) return;
 		let addedCount = 0;
 		let skipped = [];
-		this.setStatus(state, "正在提取上下文...");
 		for (let item of items) {
-			let result = await this.resolveContextSource(item, state.window).catch((e) => ({ ok: false, reason: e.message || String(e) }));
+			let pending = this.getPendingDocumentSource(item, regularItemMode);
+			let result = pending ? { ok: true, sourceRef: pending }
+				: await this.resolveContextSource(item, state.window).catch((e) => ({ ok: false, reason: e.message || String(e) }));
 			if (!result?.ok) {
 				skipped.push(result?.reason || "无法解析该条目");
 				continue;
 			}
-			if ((state.pendingSourceRefs || []).some((entry) => entry.sourceID === result.sourceRef.sourceID)) {
+			const sourceID = this.getComposerSourceID(result.sourceRef);
+			if (state.pendingSourceRefs.some((entry) => this.getComposerSourceID(entry) === sourceID)) {
 				continue;
 			}
 			state.pendingSourceRefs.push(result.sourceRef);
@@ -3820,6 +4043,70 @@ ZoteroCopilot = {
 		if (addedCount) parts.push(`已添加 ${addedCount} 个上下文`);
 		if (skipped.length) parts.push(`跳过 ${skipped.length} 个：${skipped[0]}`);
 		this.setStatus(state, parts.join("；") || "没有可添加的上下文", skipped.length > 0 && !addedCount);
+	},
+
+	getComposerSourceID(source) {
+		return String(source.sourceID || "").replace(/:regular-markdown$/, ":regular-pdf");
+	},
+
+	getPendingDocumentSource(item, regularItemMode) {
+		const regular = item?.isRegularItem?.();
+		const pdf = item?.isPDFAttachment?.();
+		if (!regular && !pdf) return null;
+		const parent = regular ? item : item.parentItemID ? Zotero.Items.get(item.parentItemID) : null;
+		const mode = regular ? this.normalizeRegularItemContextMode(regularItemMode) : "pdf";
+		const kind = regular ? mode === "summary" ? "regular-summary" : "regular-pdf" : "pdf";
+		return {
+			sourceID: `${item.libraryID}:${item.key}:${kind}`,
+			libraryID: item.libraryID,
+			itemKey: item.key,
+			parentItemKey: parent?.key || null,
+			label: this.getItemLabel(parent || item),
+			pendingResolution: mode
+		};
+	},
+
+	async resolvePendingDocumentSource(source, window, mineruConfirmation) {
+		try {
+			const item = Zotero.Items.getByLibraryAndKey(source.libraryID, source.itemKey);
+			if (!item || item.deleted) return { ok: false, reason: "原条目不可用" };
+			return await this.resolveContextSource(item, window, mineruConfirmation, source.pendingResolution);
+		}
+		catch (error) {
+			return { ok: false, reason: error.message || String(error) };
+		}
+	},
+
+	async resolvePendingChatSources(state, messages, mineruConfirmation) {
+		const pending = this.getChatMessageHistory(messages).filter(message => message.sourceRefs?.some(source => source.pendingResolution));
+		if (!pending.length) return null;
+		this.setStatus(state, "正在准备文献上下文...");
+		const updated = [...messages];
+		const resolved = new Map();
+		const skipped = new Set();
+		let from = messages.length;
+		for (const message of pending) {
+			const sources = new Map();
+			for (const source of message.sourceRefs) {
+				if (mineruConfirmation.isCanceled()) return null;
+				const sourceID = this.getComposerSourceID(source);
+				if (!source.pendingResolution) {
+					sources.set(sourceID, source);
+					continue;
+				}
+				if (!resolved.has(sourceID)) {
+					resolved.set(sourceID, await this.resolvePendingDocumentSource(source, state.window, mineruConfirmation));
+				}
+				const result = resolved.get(sourceID);
+				if (result.ok) sources.set(sourceID, result.sourceRef);
+				else skipped.add(`${source.label}：${result.reason}`);
+			}
+			const position = messages.indexOf(message);
+			updated[position] = { ...message, sourceRefs: [...sources.values()] };
+			from = Math.min(from, position);
+		}
+		if (skipped.size) state.requestContextNotice = `（跳过 ${skipped.size} 个上下文：${skipped.values().next().value}）`;
+		return { messages: updated, from };
 	},
 
 	normalizeItemsToParentRegularItems(items) {
@@ -3848,26 +4135,7 @@ ZoteroCopilot = {
 			this.setStatus(state, "多选中没有可总结的文献条目", true);
 			return;
 		}
-		let addedCount = 0;
-		let skipped = [];
-		this.setStatus(state, `正在为 ${parentItems.length} 篇文献准备 AI 总结上下文...`);
-		for (let parentItem of parentItems) {
-			let result = await this.resolveSummaryContextSource(parentItem, state.window).catch((e) => ({ ok: false, reason: e.message || String(e) }));
-			if (!result?.ok) {
-				skipped.push(`${this.getItemLabel(parentItem)}：${result?.reason || "无法生成总结"}`);
-				continue;
-			}
-			if ((state.pendingSourceRefs || []).some((entry) => entry.sourceID === result.sourceRef.sourceID)) {
-				continue;
-			}
-			state.pendingSourceRefs.push(result.sourceRef);
-			addedCount += 1;
-		}
-		this.renderPendingSources(state);
-		let parts = [];
-		if (addedCount) parts.push(`已添加 ${addedCount} 篇文献总结`);
-		if (skipped.length) parts.push(`跳过 ${skipped.length} 篇：${skipped[0]}`);
-		this.setStatus(state, parts.join("；") || "没有可添加的总结上下文", skipped.length > 0 && !addedCount);
+		await this.addPendingItemsToComposer(state, parentItems, "summary");
 	},
 
 	removePendingSource(state, sourceID) {
@@ -3906,7 +4174,7 @@ ZoteroCopilot = {
 		}
 		editTarget.session.data.messages[editTarget.index] = updatedMessage;
 		editTarget.session.data.updatedAt = new Date().toISOString();
-		await this.saveSession(editTarget.session);
+		await this.saveSession(editTarget.session, { from: editTarget.index, to: editTarget.index + 1 });
 		let sessionID = editTarget.session.data.sessionID;
 		this.cancelEdit(state);
 		await this.refreshSessions(state, { targetSessionID: sessionID });
@@ -3914,16 +4182,34 @@ ZoteroCopilot = {
 	},
 
 	async handleSend(state) {
-		if (state.isSending) return;
+		if (state.isSending || state.preparingTurn || state.readingLoad || this.changingSessionStorage || state.sessionMode === "manager") return;
+		if (state.sessionMode === "independent" && (state.sessionLoad || state.sessionReading)) return;
 		if (state.editTargetMessageID) {
 			await this.saveEditedMessage(state);
 			return;
 		}
 		let prompt = String(state.input.value || "").trim();
 		if (!prompt) return;
-		let session = state.currentSession || await this.createSession();
+		if (state.sessionMode === "reading" && !state.readingDocument) return;
+		let session;
+		let pendingSources;
+		let mineruConfirmation = { fromChat: true };
+		state.preparingTurn = true;
+		this.updateSendButton(state);
+		try {
+			pendingSources = (state.pendingSourceRefs || []).map(entry => ({ ...entry }));
+			if (state.sessionMode === "reading") pendingSources = await this.withReadingSource(state, pendingSources, mineruConfirmation);
+			if (state.disposed) return;
+			session = state.currentSession;
+			if (!session && state.readingDocument) session = await this.loadReadingSession(state.readingDocument);
+			session ||= this.createSession(state.readingDocument);
+		}
+		finally {
+			state.preparingTurn = false;
+			this.updateSendButton(state);
+		}
+		if (state.disposed) return;
 		state.currentSession = session;
-		let pendingSources = (state.pendingSourceRefs || []).map((entry) => ({ ...entry }));
 		let userMessage = {
 			messageID: state.editTargetMessageID || this.makeID("user"),
 			role: "user",
@@ -3940,18 +4226,19 @@ ZoteroCopilot = {
 		await this.runUserTurn(state, {
 			session,
 			userMessage,
+			mineruConfirmation,
 			replaceFromMessageID,
 			regenerateExistingUser: !!replaceFromMessageID
 		});
 	},
 
 	async handleRegenerate(state) {
-		if (state.isSending) return;
+		if (state.isSending || state.preparingTurn || this.changingSessionStorage) return;
 		if (!state.editTargetMessageID || state.editTargetRole !== "user") return;
 		let prompt = String(state.input.value || "").trim();
 		if (!prompt) return;
-		let session = state.currentSession || await this.createSession();
-		state.currentSession = session;
+		let session = state.currentSession;
+		if (!session) return;
 		let pendingSources = (state.pendingSourceRefs || []).map((entry) => ({ ...entry }));
 		let userMessage = {
 			messageID: state.editTargetMessageID,
@@ -4026,7 +4313,7 @@ ZoteroCopilot = {
 
 	async handleRenameCurrentSession(state) {
 		let session = state.currentSession;
-		if (!session) return;
+		if (!session || session.revision === null || session.data.document || state.preparingTurn || this.changingSessionStorage) return;
 		if (state.isSending) {
 			this.setStatus(state, "生成过程中暂不允许重命名会话", true);
 			return;
@@ -4043,7 +4330,7 @@ ZoteroCopilot = {
 
 	async handleDeleteCurrentSession(state) {
 		let session = state.currentSession;
-		if (!session) return;
+		if (!session || session.revision === null || state.preparingTurn || this.changingSessionStorage) return;
 		if (state.isSending) {
 			this.setStatus(state, "生成过程中暂不允许删除会话", true);
 			return;
@@ -4053,13 +4340,15 @@ ZoteroCopilot = {
 		if (!confirmed) return;
 		let deletedSessionID = session.data.sessionID;
 		let nextSessionID = (state.sessions || []).find((entry) => entry.data.sessionID !== deletedSessionID)?.data?.sessionID || null;
-		await this.deleteSessionAttachment(session);
+		await this.deleteStoredSession(session);
+		state.currentSession = null;
 		state.pendingSourceRefs = [];
 		state.editTargetMessageID = null;
 		state.editTargetRole = null;
 		state.input.value = "";
 		this.renderPendingSources(state);
-		await this.refreshSessions(state, { targetSessionID: nextSessionID });
+		if (state.sessionMode === "reading") await this.showReadingDocument(state, state.readingDocument);
+		else await this.refreshSessions(state, { targetSessionID: nextSessionID });
 		this.setStatus(state, `已删除会话：${title}`);
 	},
 
@@ -4143,20 +4432,32 @@ ZoteroCopilot = {
 			this.setStatus(state, "只能删除当前会话的最后一条消息", true);
 			return;
 		}
-		let confirmed = state.window?.confirm?.("确定删除最后一条消息吗？");
+		let confirmed = state.window?.confirm?.(messages.length === 1 ? "确定删除这条消息及空白会话吗？" : "确定删除最后一条消息吗？");
 		if (!confirmed) return;
+		if (messages.length === 1) {
+			if (session.revision !== null) await this.deleteStoredSession(session);
+			state.sessions = (state.sessions || []).filter(entry => entry.data.sessionID !== session.data.sessionID);
+			if (state.currentSession !== session) {
+				if (!state.disposed) this.renderSessionMenu(state);
+				return;
+			}
+			if (state.sessionMode === "reading") await this.showReadingDocument(state, state.readingDocument);
+			else await this.handleNewChat(state);
+			this.setStatus(state, "已删除最后一条消息和空白会话");
+			return;
+		}
 		session.data.messages = messages.slice(0, -1);
 		session.data.updatedAt = new Date().toISOString();
 		state.rawMarkdownMessageIDs?.delete?.(messageID);
 		if (state.editTargetMessageID === messageID) {
 			this.cancelEdit(state);
 		}
-		await this.saveSession(session);
+		await this.saveSession(session, { from: session.data.messages.length });
 		await this.refreshSessions(state, { targetSessionID: session.data.sessionID });
 		this.setStatus(state, "已删除最后一条消息");
 	},
 
-	async runUserTurn(state, { session, userMessage, replaceFromMessageID = null }) {
+	async runUserTurn(state, { session, userMessage, replaceFromMessageID = null, mineruConfirmation = { fromChat: true } }) {
 		let requestID = this.makeID("request");
 		let AbortCtor = typeof AbortController !== "undefined" ? AbortController : state.window?.AbortController;
 		let controller = AbortCtor ? new AbortCtor() : null;
@@ -4173,6 +4474,8 @@ ZoteroCopilot = {
 		state.currentStreamReader = null;
 		state.activeRequestID = requestID;
 		state.currentStreaming = active;
+		const isCanceled = () => active.finalized || state.activeRequestID !== requestID || state.stopRequested || state.disposed;
+		mineruConfirmation.isCanceled = isCanceled;
 		state.requestContextNotice = "";
 		state.sendButton.disabled = true;
 		state.input.disabled = true;
@@ -4199,6 +4502,7 @@ ZoteroCopilot = {
 				&& !session.data.autoTitleLocked
 				&& !messages.some((entry) => entry?.role === "user")
 			);
+			const changedPosition = messages.length;
 			messages.push(userMessage);
 			session.data.messages = messages;
 			if (shouldAutoTitle) {
@@ -4208,9 +4512,19 @@ ZoteroCopilot = {
 			}
 			session.data.updatedAt = new Date().toISOString();
 			this.renderCurrentSession(state);
-			await this.saveSession(session);
+			await this.saveSession(session, { from: changedPosition });
 			initialSaved = true;
-			if (active.finalized || state.activeRequestID !== requestID || state.stopRequested) return;
+			this.rememberIndependentSession(state, session);
+			if (isCanceled()) return;
+			phase = "准备文献上下文";
+			const prepared = await this.resolvePendingChatSources(state, messages, mineruConfirmation);
+			if (isCanceled()) return;
+			if (prepared) {
+				session.data.messages = prepared.messages;
+				await this.saveSession(session, { from: prepared.from });
+				if (isCanceled()) return;
+				this.renderCurrentSession(state);
+			}
 
 			streaming = this.appendStreamingAssistantMessage(state);
 			active.streaming = streaming;
@@ -4218,7 +4532,7 @@ ZoteroCopilot = {
 				// Only the title result runs in parallel. Its save waits until this turn has finished.
 				titleTask = this.generateSessionTitle({
 					userPrompt: userMessage.content || "",
-					sourceRefs: userMessage.sourceRefs || [],
+					sourceRefs: session.data.messages[changedPosition].sourceRefs || [],
 					signal: controller?.signal || null
 				}).catch((error) => {
 					if (error?.name !== "AbortError") this.log(`Auto title generation failed: ${error}`);
@@ -4231,6 +4545,7 @@ ZoteroCopilot = {
 				session: session.data,
 				signal: controller?.signal,
 				state,
+				mineruConfirmation,
 				onReader: (reader) => {
 					if (active.finalized || state.activeRequestID !== requestID) {
 						Promise.resolve(reader?.cancel?.()).catch((e) => this.log(`Stream cancellation failed: ${e}`));
@@ -4272,7 +4587,7 @@ ZoteroCopilot = {
 			replyAdded = true;
 			session.data.updatedAt = new Date().toISOString();
 			phase = "保存回答";
-			await this.saveSession(session);
+			await this.saveSession(session, { from: session.data.messages.length - 1 });
 			if (active.finalized || state.activeRequestID !== requestID) return;
 			phase = "刷新会话";
 			await this.refreshSessions(state, { targetSessionID: session.data.sessionID, requestID });
@@ -4295,6 +4610,7 @@ ZoteroCopilot = {
 			Zotero.logError(e);
 			let failure = `${phase}失败：${e.message || e}`;
 			if (initialSaved && !replyAdded) {
+				const changedPosition = session.data.messages.length;
 				if (streaming?.message && (streaming.message.content || streaming.message.reasoning)) {
 					session.data.messages.push(streaming.message);
 				}
@@ -4307,7 +4623,7 @@ ZoteroCopilot = {
 				});
 				session.data.updatedAt = new Date().toISOString();
 				try {
-					await this.saveSession(session);
+					await this.saveSession(session, { from: changedPosition });
 				}
 				catch (saveError) {
 					Zotero.logError(saveError);
@@ -4335,25 +4651,26 @@ ZoteroCopilot = {
 
 	async applyGeneratedSessionTitle(state, session, firstMessageID, fallbackTitle, title) {
 		return this.queueSessionSave(session, async () => {
-			if (session.attachment?.deleted || state.disposed) return;
+			if (session.deleted || state.disposed || this.changingSessionStorage || session.sessionStorageGeneration !== this.sessionStorageGeneration) return;
 			let sessionID = session.data.sessionID;
 			let liveSessions = () => [session, state.currentSession, ...(state.sessions || [])]
 				.filter((entry) => entry?.data?.sessionID === sessionID);
 			if (liveSessions().some((entry) => entry.data.title !== fallbackTitle)) return;
 			// Reload before patching only the title, so a later turn cannot be overwritten.
-			let latest = await this.loadSessionAttachment(session.item, session.attachment);
+			let latest = await this.loadStoredSession(sessionID, true);
 			if (!latest || latest.data.title !== fallbackTitle
 				|| latest.data.messages.find((entry) => entry.role === "user")?.messageID !== firstMessageID) return;
-			if (session.attachment?.deleted || state.disposed
+			if (session.deleted || state.disposed || this.changingSessionStorage
+				|| session.sessionStorageGeneration !== this.sessionStorageGeneration
 				|| liveSessions().some((entry) => entry.data.title !== fallbackTitle)) return;
-			latest.store = session.store;
+			const revision = latest.revision;
 			latest.data.title = title;
 			await this.writeSession(latest);
 			for (let entry of liveSessions()) {
 				if (entry.data.title === fallbackTitle) entry.data.title = title;
+				if (entry.revision === revision) entry.revision = latest.revision;
 			}
 			if (state.currentSession?.data?.sessionID === sessionID && state.currentSession.data.title === title && !state.disposed) {
-				state.sessionSelect.setAttribute("tooltiptext", `选择会话：${title}`);
 				this.renderSessionMenu(state);
 			}
 		});
@@ -4772,16 +5089,21 @@ ZoteroCopilot = {
 		return low ? source.slice(0, low) + marker : "";
 	},
 
+	getChatMessageHistory(messages) {
+		const history = (messages || [])
+			.filter((entry) => !entry.error && ["user", "assistant"].includes(entry.role))
+			.slice(-this.getChatHistoryMessageCount());
+		while (history[0]?.role === "assistant") history.shift();
+		return history;
+	},
+
 	buildChatMessages(session, { onBudget = null } = {}) {
 		let activePrompt = this.getActiveSystemPrompt();
 		let systemMessage = {
 			role: "system",
 			content: String(activePrompt?.content || this.DEFAULT_SYSTEM_PROMPT_CONTENT).trim()
 		};
-		let history = (session.messages || [])
-			.filter((entry) => !entry.error && ["user", "assistant"].includes(entry.role))
-			.slice(-this.getChatHistoryMessageCount());
-		while (history[0]?.role === "assistant") history.shift();
+		let history = this.getChatMessageHistory(session.messages);
 		let bareMessages = history.map((entry) => ({ role: entry.role, content: String(entry.content || "") }));
 		let sources = new Map(bareMessages.map((message, index) => [message, history[index].sourceRefs || []]));
 		let messages = this.trimRequestHistory([systemMessage, ...bareMessages]);
@@ -4893,7 +5215,7 @@ ZoteroCopilot = {
 		}
 	},
 
-	async requestMessagesCompletionWithTools({ llm, messages, signal, onDelta, window = null, state = null }) {
+	async requestMessagesCompletionWithTools({ llm, messages, signal, onDelta, window = null, state = null, mineruConfirmation = { fromChat: true } }) {
 		if (!llm?.apiBaseURL || !llm?.apiKey || !llm?.model) {
 			throw new Error("请先在设置中填写供应商 API Base URL、API Key 和模型名");
 		}
@@ -4959,7 +5281,7 @@ ZoteroCopilot = {
 			}
 			for (let toolCall of toolCalls) {
 				checkCancelled();
-				let toolResult = await this.runToolCall(toolCall, { window });
+				let toolResult = await this.runToolCall(toolCall, { window, mineruConfirmation });
 				checkCancelled();
 				conversation.push({
 					role: "tool",
@@ -4971,14 +5293,14 @@ ZoteroCopilot = {
 		throw new Error("工具调用轮数超过上限，已停止");
 	},
 
-	async runToolCall(toolCall, { window = null } = {}) {
+	async runToolCall(toolCall, { window = null, mineruConfirmation } = {}) {
 		let functionName = String(toolCall?.function?.name || "").trim();
 		let args = this.parseToolArguments(toolCall?.function?.arguments || "");
 		switch (functionName) {
 			case "search_library_items":
 				return await this.runSearchLibraryItemsTool(args, { window });
 			case "get_article_content":
-				return await this.runGetArticleContentTool(args, { window });
+				return await this.runGetArticleContentTool(args, { window, mineruConfirmation });
 			default:
 				throw new Error(`未知工具：${functionName || "未命名工具"}`);
 		}
@@ -5125,9 +5447,16 @@ ZoteroCopilot = {
 		};
 	},
 
-	async runGetArticleContentTool(args, { window = null } = {}) {
+	async runGetArticleContentTool(args, { window = null, mineruConfirmation } = {}) {
 		let item = this.resolveItemRef(args?.itemRef);
-		let markdownAttachment = await this.ensureMineruMarkdownAttachment(item, window || this.getToolExecutionWindow());
+		let markdownAttachment;
+		try {
+			markdownAttachment = await this.ensureMineruMarkdownAttachment(item, window || this.getToolExecutionWindow(), mineruConfirmation);
+		}
+		catch (error) {
+			if (error?.code !== "MINERU_PARSE_DECLINED") throw error;
+			return { ok: false, error: error.message };
+		}
 		let { markdown: rawText } = await this.readAttachmentMarkdown(markdownAttachment);
 		let content = this.compactWhitespace(this.removeLocalImageReferences(rawText));
 		if (!content) {
@@ -5191,15 +5520,15 @@ ZoteroCopilot = {
 		}
 	},
 
-	async requestChatCompletion({ session, onDelta, signal, onReader, state = null }) {
+	async requestChatCompletion({ session, onDelta, signal, onReader, state = null, mineruConfirmation }) {
 		let llm = this.getLLMSettings();
 		let messages = this.buildChatMessages(session, { onBudget: (stats) => {
 			if (!state) return;
-			state.requestContextNotice = stats.droppedMessages || stats.truncatedSources || stats.omittedSources
+			state.requestContextNotice += stats.droppedMessages || stats.truncatedSources || stats.omittedSources
 				? "（部分历史或文献内容已裁剪）" : "";
 			this.setStatus(state, "正在请求模型..." + state.requestContextNotice);
 		} });
-		let toolWindow = this.getToolExecutionWindow();
+		let toolWindow = state?.window?.ZoteroPane ? state.window : this.getToolExecutionWindow();
 		if (this.buildEnabledToolDefinitions(toolWindow, state).length) {
 			return await this.requestMessagesCompletionWithTools({
 				llm,
@@ -5207,7 +5536,8 @@ ZoteroCopilot = {
 				onDelta,
 				signal,
 				window: toolWindow,
-				state
+				state,
+				mineruConfirmation
 			});
 		}
 		return await this.requestMessagesCompletion({
@@ -5339,7 +5669,7 @@ ZoteroCopilot = {
 		return content;
 	},
 
-	async resolveContextSource(item, window) {
+	async resolveContextSource(item, window, mineruConfirmation, regularItemMode) {
 		if (!item) return { ok: false, reason: "缺少条目" };
 		if (item.isNote?.()) {
 			return await this.resolveNoteSource(item);
@@ -5352,12 +5682,12 @@ ZoteroCopilot = {
 				return await this.resolveMarkdownSource(item);
 			}
 			if (item.isPDFAttachment?.()) {
-				return await this.resolvePDFAttachmentSource(item, window);
+				return await this.resolvePDFAttachmentSource(item, window, mineruConfirmation);
 			}
 			return { ok: false, reason: "当前仅支持 Markdown 或 PDF 附件" };
 		}
 		if (item.isRegularItem?.()) {
-			return await this.resolveRegularItemSource(item, window);
+			return await this.resolveRegularItemSource(item, window, mineruConfirmation, regularItemMode);
 		}
 		return { ok: false, reason: "不支持的条目类型" };
 	},
@@ -5467,9 +5797,9 @@ ZoteroCopilot = {
 		};
 	},
 
-	async resolvePDFAttachmentSource(attachment, window) {
+	async resolvePDFAttachmentSource(attachment, window, mineruConfirmation) {
 		let parentItem = attachment.parentItemID ? Zotero.Items.get(attachment.parentItemID) : null;
-		let extracted = await this.extractPDFTextWithFallback(attachment, parentItem, window);
+		let extracted = await this.extractPDFTextWithFallback(attachment, parentItem, window, mineruConfirmation);
 		if (!extracted?.text) return { ok: false, reason: "PDF 无法提取文本" };
 		return {
 			ok: true,
@@ -5487,9 +5817,9 @@ ZoteroCopilot = {
 		};
 	},
 
-	async resolveRegularItemSource(item, window) {
-		if (this.getWindowConversationRuntimeConfig(window).regularItemContextMode === "summary") {
-			return await this.resolveSummaryContextSource(item, window);
+	async resolveRegularItemSource(item, window, mineruConfirmation, regularItemMode = this.getWindowConversationRuntimeConfig(window).regularItemContextMode) {
+		if (regularItemMode === "summary") {
+			return await this.resolveSummaryContextSource(item, window, mineruConfirmation);
 		}
 		let mineruAttachment = this.findMineruMarkdownAttachment(item);
 		if (mineruAttachment) {
@@ -5509,7 +5839,7 @@ ZoteroCopilot = {
 		if (!pdfAttachment) {
 			return { ok: false, reason: "该文献下没有可用 PDF 附件" };
 		}
-		let extracted = await this.extractPDFTextWithFallback(pdfAttachment, item, window);
+		let extracted = await this.extractPDFTextWithFallback(pdfAttachment, item, window, mineruConfirmation);
 		if (!extracted?.text) {
 			return { ok: false, reason: "文献的 PDF 无法提取文本" };
 		}
@@ -5592,7 +5922,24 @@ ZoteroCopilot = {
 		return null;
 	},
 
-	async ensureMineruMarkdownAttachment(parentItem, window) {
+	confirmMineruParse(window, item, confirmation) {
+		if (!confirmation?.fromChat || confirmation.isCanceled?.()) return false;
+		if (confirmation.approved === undefined) {
+			let title = this.getItemLabel(item);
+			try {
+				confirmation.approved = window?.confirm?.(
+					`允许将本次提问中需要解析的 PDF 原文件上传到 MinerU 吗？\n\n首份文献为「${title}」。这可能包括文献工具找到的其他文献。选择取消将跳过本次提问中的所有 MinerU 上传。`
+				) === true;
+			}
+			catch (error) {
+				this.log(`MinerU confirmation failed: ${error}`);
+				confirmation.approved = false;
+			}
+		}
+		return confirmation.approved;
+	},
+
+	async ensureMineruMarkdownAttachment(parentItem, window, mineruConfirmation) {
 		let existing = this.findMineruMarkdownAttachment(parentItem);
 		if (existing) return existing;
 		let mineru = this.getMineruRuntime(window);
@@ -5607,10 +5954,18 @@ ZoteroCopilot = {
 		if (!attachment) {
 			throw new Error("该文献下没有可用 PDF 附件");
 		}
-		let parsedResult = await mineru.parseAttachmentWithMineru(attachment, settings, {});
+		if (typeof mineru.parseAttachmentWithMineru !== "function") {
+			throw new Error("zotero-mineru 未暴露 PDF 解析接口");
+		}
 		if (typeof mineru.saveResultAsMarkdownAttachment !== "function") {
 			throw new Error("zotero-mineru 未暴露保存 Markdown 的接口");
 		}
+		if (!this.confirmMineruParse(window, parentItem, mineruConfirmation)) {
+			let error = new Error("已取消将 PDF 上传到 MinerU");
+			error.code = "MINERU_PARSE_DECLINED";
+			throw error;
+		}
+		let parsedResult = await mineru.parseAttachmentWithMineru(attachment, settings, {});
 		let saveResult = await mineru.saveResultAsMarkdownAttachment({
 			attachment,
 			parentItem,
@@ -5636,7 +5991,7 @@ ZoteroCopilot = {
 		return plainText;
 	},
 
-	async ensureMineruSummaryNote(parentItem, window) {
+	async ensureMineruSummaryNote(parentItem, window, mineruConfirmation) {
 		let existing = this.findMineruSummaryNote(parentItem);
 		if (existing) return existing;
 		let mineru = this.getMineruRuntime(window);
@@ -5650,7 +6005,7 @@ ZoteroCopilot = {
 		if (!llmSettings?.apiBaseURL || !llmSettings?.apiKey || !llmSettings?.model) {
 			throw new Error("zotero-mineru 尚未配置完整的 LLM 设置");
 		}
-		let markdownAttachment = await this.ensureMineruMarkdownAttachment(parentItem, window);
+		let markdownAttachment = await this.ensureMineruMarkdownAttachment(parentItem, window, mineruConfirmation);
 		let plainText = await this.buildMineruSummaryPlainText(markdownAttachment);
 		let summary = await mineru.callLLMForSummary(plainText, llmSettings, llmSettings.summaryLanguage);
 		await mineru.saveSummaryAsNote({
@@ -5664,13 +6019,13 @@ ZoteroCopilot = {
 		return saved;
 	},
 
-	async resolveSummaryContextSource(parentItem, window) {
+	async resolveSummaryContextSource(parentItem, window, mineruConfirmation) {
 		if (!parentItem?.isRegularItem?.()) {
 			return { ok: false, reason: "仅支持文献父条目总结" };
 		}
 		let note = this.findMineruSummaryNote(parentItem);
 		if (!note) {
-			note = await this.ensureMineruSummaryNote(parentItem, window);
+			note = await this.ensureMineruSummaryNote(parentItem, window, mineruConfirmation);
 		}
 		let noteResult = await this.resolveNoteSource(note);
 		if (!noteResult?.ok) {
@@ -5686,7 +6041,7 @@ ZoteroCopilot = {
 		return noteResult;
 	},
 
-	async extractPDFTextWithFallback(attachment, parentItem, window) {
+	async extractPDFTextWithFallback(attachment, parentItem, window, mineruConfirmation) {
 		let markdownAttachment = this.findMineruMarkdownAttachment(parentItem, attachment);
 		if (markdownAttachment) {
 			let markdownResult = await this.resolveMarkdownSource(markdownAttachment);
@@ -5702,7 +6057,8 @@ ZoteroCopilot = {
 		if (mineru) {
 			try {
 				let settings = mineru.getSettings?.();
-				if (settings?.apiToken && typeof mineru.parseAttachmentWithMineru === "function") {
+				if (settings?.apiToken && typeof mineru.parseAttachmentWithMineru === "function"
+					&& this.confirmMineruParse(window, parentItem || attachment, mineruConfirmation)) {
 					let parsed = await mineru.parseAttachmentWithMineru(attachment, settings, {});
 					let rawText = parsed?.rawMarkdownText || parsed?.markdownText || "";
 					if (rawText.trim()) {
@@ -5839,74 +6195,181 @@ ZoteroCopilot = {
 		}
 	},
 
-	async ensureChatCollection() {
-		let libraryID = Zotero.Libraries.userLibraryID;
-		let storedKey = (Zotero.Prefs.get(this.PREF_BRANCH + "chatCollectionKey", true) || "").trim();
-		let existing = storedKey ? this.findCollectionByKey(libraryID, storedKey) : null;
-		if (!existing) {
-			existing = this.findCollectionByName(libraryID, this.COLLECTION_NAME);
-		}
-		if (existing) {
-			this.setStringPref("chatCollectionKey", existing.key);
-			return existing;
-		}
-
-		let collection = new Zotero.Collection();
-		collection.libraryID = libraryID;
-		collection.name = this.COLLECTION_NAME;
-		await collection.saveTx();
-		this.setStringPref("chatCollectionKey", collection.key);
-		return collection;
+	getDefaultSessionStorageDirectory() {
+		return PathUtils.join(Zotero.DataDirectory.dir, this.SESSION_STORAGE_DIRECTORY);
 	},
 
-	async ensureConversationStore() {
-		let collection = await this.ensureChatCollection();
-		let libraryID = collection.libraryID;
-		let storedKey = String(Zotero.Prefs.get(this.PREF_BRANCH + "chatStoreItemKey", true) || "").trim();
-		let item = storedKey ? Zotero.Items.getByLibraryAndKey?.(libraryID, storedKey) : null;
-		if (!item || item.deleted) {
-			item = await this.findConversationStoreItem(collection);
-		}
-		if (!item) {
-			item = new Zotero.Item("document");
-			item.libraryID = libraryID;
-			item.setField("title", this.STORE_ITEM_TITLE);
-			if (typeof item.setCollections === "function") {
-				item.setCollections([collection.id]);
-			}
-			item.addTag(this.CHAT_TAG, 0);
-			await item.saveTx();
-		}
-		else {
-			item.setField("title", this.STORE_ITEM_TITLE);
-			item.addTag(this.CHAT_TAG, 0);
-			await item.saveTx();
-		}
-		this.setStringPref("chatStoreItemKey", item.key);
-		await this.migrateLegacySessionsToStore(collection, item);
-		return { item };
+	getSessionStorePath(directory) {
+		const requested = directory || Zotero.Prefs.get(this.PREF_BRANCH + "sessionStorageDirectory", true);
+		const folder = !requested || this.sameSessionPath(requested, Zotero.DataDirectory.dir)
+			? this.getDefaultSessionStorageDirectory() : requested;
+		return PathUtils.join(folder, this.SESSION_DATABASE_NAME);
 	},
 
-	async findConversationStoreItem(collection) {
-		let search = new Zotero.Search();
-		search.libraryID = collection.libraryID;
-		search.addCondition("itemType", "is", "document");
-		search.addCondition("tag", "is", this.CHAT_TAG);
-		let ids = await search.search();
-		for (let id of ids) {
-			let item = Zotero.Items.get(id);
-			if (!item || item.deleted) continue;
-			let collections = item.getCollections?.() || [];
-			if (collections.length && !collections.includes(collection.id)) continue;
-			if (String(item.getField?.("title") || "").trim() === this.STORE_ITEM_TITLE) {
-				return item;
+	sameSessionPath(first, second) {
+		const normalize = path => {
+			const normalized = PathUtils.normalize(path);
+			return Zotero.isWin ? normalized.toLowerCase() : normalized;
+		};
+		return normalize(first) === normalize(second);
+	},
+
+	async prepareDefaultSessionStorage(dbPath) {
+		const dataDirectory = Zotero.DataDirectory.dir;
+		const destination = this.getDefaultSessionStorageDirectory();
+		await IOUtils.makeDirectory(destination, { createAncestors: true });
+		const legacyPath = PathUtils.join(dataDirectory, this.SESSION_DATABASE_NAME);
+		if (!await IOUtils.exists(dbPath) && await IOUtils.exists(legacyPath)) {
+			const old = new ZoteroCopilotSessionStore(new Zotero.DBConnection(legacyPath));
+			try {
+				await old.verify({ integrity: false });
+				await old.checkpointForMove();
+			}
+			finally {
+				await old.close();
+			}
+			for (const suffix of ["-wal", "-journal"]) {
+				const companion = legacyPath + suffix;
+				if (await IOUtils.exists(companion) && (await IOUtils.stat(companion)).size > 0) {
+					throw new Error("旧对话数据库尚有未合并的日志，请重启 Zotero 后重试");
+				}
+			}
+			await IOUtils.move(legacyPath, dbPath, { noOverwrite: true });
+		}
+		try {
+			for (const file of await IOUtils.getChildren(dataDirectory)) {
+				const name = PathUtils.filename(file);
+				if (!/^zotero-copilot-before-restore-backup-\d+-[a-z0-9]+\.json$/i.test(name)) continue;
+				const target = PathUtils.join(destination, name);
+				if ((await IOUtils.stat(file)).type === "regular" && !await IOUtils.exists(target)) {
+					await IOUtils.move(file, target, { noOverwrite: true }).catch(error => Zotero.logError(error));
+				}
 			}
 		}
-		return null;
+		catch (error) {
+			Zotero.logError(error);
+		}
+	},
+
+	getSessionStore() {
+		if (!this.sessionStorePromise) {
+			const opening = (async () => {
+				const dbPath = this.getSessionStorePath();
+				const custom = !this.sameSessionPath(PathUtils.parent(dbPath), this.getDefaultSessionStorageDirectory());
+				if (custom) {
+					if (!await IOUtils.exists(dbPath)) throw new Error(`对话数据库不可用：${dbPath}`);
+				}
+				else await this.prepareDefaultSessionStorage(dbPath);
+				const store = new ZoteroCopilotSessionStore(new Zotero.DBConnection(dbPath));
+				try {
+					if (custom) await store.verify({ integrity: false });
+					await store.initialize();
+					await store.importLegacy(() => this.readLegacyConversations());
+					return store;
+				}
+				catch (error) {
+					await store.close().catch(e => Zotero.logError(e));
+					throw error;
+				}
+			})().catch(error => {
+				if (this.sessionStorePromise === opening) this.sessionStorePromise = null;
+				throw error;
+			});
+			this.sessionStorePromise = opening;
+		}
+		return this.sessionStorePromise;
+	},
+
+	async changeSessionStorage(action, { reload = true } = {}) {
+		const views = () => (Zotero.getMainWindows?.() || []).map(window => this.windows.get(window)).filter(view => view && !view.disposed);
+		if (this.changingSessionStorage || this.sessionSaveQueues.size || views().some(view => view.isSending || view.preparingTurn)) {
+			throw new Error("请等待各窗口中的回答和保存完成后再试");
+		}
+		this.changingSessionStorage = true;
+		const operation = this.sessionStorageOperation = (async () => {
+			try {
+				views().forEach(view => this.updateReadingControls(view));
+				const result = await action();
+				if (!reload) return result;
+				this.sessionStorageGeneration = (this.sessionStorageGeneration || 0) + 1;
+				await Promise.all(views().map(async view => {
+					view.sessionLoad = view.sessionSelection = view.sessionReading = null;
+					view.readingLoad = view.managerLoad = null;
+					view.currentSession = null;
+					view.sessions = [];
+					view.sessionsReady = false;
+					view.readingSelectionID = undefined;
+					view.pendingSourceRefs = [];
+					view.editTargetMessageID = view.editTargetRole = null;
+					view.input.value = "";
+					if (!view.isOpen) return;
+					try {
+						if (view.sessionMode === "manager") await this.refreshReadingManager(view);
+						else if (view.sessionMode === "reading") {
+							view.readingSelectionID = this.getReadingDocument(view.window)?.id || null;
+							await this.showReadingDocument(view, view.readingDocument);
+						}
+						else await this.refreshSessions(view);
+					}
+					catch (error) {
+						this.handleStateError(view, "刷新会话失败", error);
+					}
+				}));
+				return result;
+			}
+			finally {
+				this.changingSessionStorage = false;
+				views().forEach(view => this.updateReadingControls(view));
+			}
+		})();
+		try {
+			return await operation;
+		}
+		finally {
+			if (this.sessionStorageOperation === operation) this.sessionStorageOperation = null;
+		}
+	},
+
+	async setSessionStorageDirectory(directory, { openExisting = false } = {}) {
+		const path = this.getSessionStorePath(directory);
+		if (this.sameSessionPath(path, this.getSessionStorePath())) return false;
+		return this.changeSessionStorage(async () => {
+			const destination = PathUtils.parent(path);
+			const useDefault = this.sameSessionPath(destination, this.getDefaultSessionStorageDirectory());
+			const exists = await IOUtils.exists(path);
+			if (exists !== openExisting) throw new Error("目标文件状态有变，请重新选择文件夹");
+			if (!exists) {
+				if (useDefault) await IOUtils.makeDirectory(destination, { createAncestors: true });
+				const source = await this.getSessionStore();
+				const temporary = `${path}.${this.makeID("copy")}.tmp`;
+				try {
+					await source.copyTo(temporary);
+					await IOUtils.move(temporary, path, { noOverwrite: true });
+				}
+				finally {
+					await IOUtils.remove(temporary, { ignoreAbsent: true }).catch(error => Zotero.logError(error));
+				}
+			}
+
+			const previous = this.sessionStorePromise;
+			const next = new ZoteroCopilotSessionStore(new Zotero.DBConnection(path));
+			try {
+				await next.verify();
+				await next.initialize();
+				this.setStringPref("sessionStorageDirectory", useDefault ? "" : destination);
+			}
+			catch (error) {
+				await next.close().catch(closeError => Zotero.logError(closeError));
+				throw error;
+			}
+			this.sessionStorePromise = Promise.resolve(next);
+			await previous?.then(store => store.close()).catch(error => Zotero.logError(error));
+			return true;
+		}, { reload: openExisting });
 	},
 
 	normalizeSessionData(data, index = 0) {
-		if (!data || typeof data !== "object") return null;
+		if (!data || typeof data !== "object" || Array.isArray(data)) return null;
 		let normalized = { ...data };
 		let number = Number(normalized.number);
 		if (!Number.isFinite(number) || number < 1) {
@@ -5922,127 +6385,71 @@ ZoteroCopilot = {
 		}
 		normalized.sessionID = String(normalized.sessionID || (Number.isFinite(number) && number > 0 ? `session-${number}` : this.makeSessionStorageKey(normalized.createdAt))).trim() || this.makeSessionStorageKey(normalized.createdAt);
 		normalized.title = String(normalized.title || "").trim();
-		normalized.createdAt = normalized.createdAt || new Date().toISOString();
-		normalized.updatedAt = normalized.updatedAt || normalized.createdAt;
+		normalized.createdAt = String(normalized.createdAt || new Date().toISOString());
+		normalized.updatedAt = String(normalized.updatedAt || normalized.createdAt);
 		normalized.sourceRefs = Array.isArray(normalized.sourceRefs) ? normalized.sourceRefs : [];
-		normalized.messages = Array.isArray(normalized.messages) ? normalized.messages : [];
+		normalized.messages = Array.isArray(normalized.messages)
+			? normalized.messages.filter(message => message && typeof message === "object" && !Array.isArray(message)) : [];
 		return normalized;
 	},
 
-	async migrateLegacySessionsToStore(collection, storeItem) {
-		let existingAttachments = await this.getSessionAttachments(storeItem);
-		let existingSessionIDs = new Set();
-		let nextNumber = 1;
-		for (let attachment of existingAttachments) {
-			let session = await this.loadSessionAttachment(storeItem, attachment);
-			if (!session) continue;
-			existingSessionIDs.add(session.data.sessionID);
-			nextNumber = Math.max(nextNumber, (Number(session.data.number) || 0) + 1);
-		}
-		let aggregateAttachment = await this.getConversationAttachment(storeItem);
-		if (aggregateAttachment) {
-			let aggregateData = await this.loadLegacyAggregateStore(aggregateAttachment);
-			for (let sessionData of aggregateData.sessions) {
-				let normalized = this.normalizeSessionData({
-					...sessionData,
-					number: Number(sessionData.number) || nextNumber,
-					title: String(sessionData.title || "").trim() || `会话 ${Number(sessionData.number) || nextNumber}`
-				});
-				if (!normalized || existingSessionIDs.has(normalized.sessionID)) continue;
-				await this.createConversationAttachment(storeItem, normalized, this.getSessionFileName(normalized.number));
-				existingSessionIDs.add(normalized.sessionID);
-				nextNumber = Math.max(nextNumber, normalized.number + 1);
-			}
-		}
-		let search = new Zotero.Search();
-		search.libraryID = collection.libraryID;
+	async *readLegacyConversations() {
+		const libraryID = Zotero.Libraries.userLibraryID;
+		const storedKey = Zotero.Prefs.get(this.PREF_BRANCH + "chatStoreItemKey", true);
+		const stored = storedKey && Zotero.Items.getByLibraryAndKey?.(libraryID, storedKey);
+		const search = new Zotero.Search();
+		search.libraryID = libraryID;
 		search.addCondition("itemType", "is", "document");
 		search.addCondition("tag", "is", this.CHAT_TAG);
-		let ids = await search.search();
-		for (let id of ids) {
-			let item = Zotero.Items.get(id);
-			if (!item || item.deleted || item.id === storeItem.id) continue;
-			let session = await this.loadLegacySession(item);
-			if (!session) continue;
-			if (existingSessionIDs.has(session.data.sessionID)) continue;
-			let normalized = this.normalizeSessionData({
-				...session.data,
-				number: nextNumber,
-				title: String(session.data.title || "").trim() || `会话 ${nextNumber}`
-			});
-			if (!normalized) continue;
-			await this.createConversationAttachment(storeItem, normalized, this.getSessionFileName(normalized.number));
-			existingSessionIDs.add(normalized.sessionID);
-			nextNumber = Math.max(nextNumber, normalized.number + 1);
+		const items = (await search.search()).map(id => Zotero.Items.get(id)).filter(item => item && !item.deleted);
+		const stores = items.filter(item => item.getField("title") === this.STORE_ITEM_TITLE);
+		if (stored && !stored.deleted && !stores.some(item => item.id === stored.id)) stores.unshift(stored);
+		const storeIDs = new Set(stores.map(item => item.id));
+		for (const item of stores) {
+			for (const attachment of await this.getSessionAttachments(item)) {
+				const session = await this.loadSessionAttachment(item, attachment);
+				if (session) yield session.data;
+			}
 		}
-	},
-
-	findCollectionByKey(libraryID, key) {
-		if (!key) return null;
-		if (typeof Zotero.Collections?.getByLibraryAndKey === "function") {
-			return Zotero.Collections.getByLibraryAndKey(libraryID, key);
+		for (const item of stores) {
+			const aggregate = await this.getConversationAttachment(item);
+			if (aggregate) yield* (await this.loadLegacyAggregateStore(aggregate)).sessions;
 		}
-		let cache = Zotero.Collections?._objectCache || {};
-		return Object.values(cache).find((entry) => entry?.libraryID === libraryID && entry?.key === key) || null;
-	},
-
-	findCollectionByName(libraryID, name) {
-		let cache = Zotero.Collections?._objectCache || {};
-		return Object.values(cache).find((entry) => (
-			entry?.libraryID === libraryID
-			&& !entry?.deleted
-			&& !entry?.parentID
-			&& entry?.name === name
-		)) || null;
+		for (const item of items) {
+			if (storeIDs.has(item.id)) continue;
+			const session = await this.loadLegacySession(item);
+			if (session) yield session.data;
+		}
 	},
 
 	async getAllSessions() {
-		let store = await this.ensureConversationStore();
-		let attachments = await this.getSessionAttachments(store.item);
-		let sessions = [];
-		for (let attachment of attachments) {
-			let session = await this.loadSessionAttachment(store.item, attachment);
-			if (session) {
-				session.store = store;
-				sessions.push(session);
-			}
-		}
-		sessions.sort((a, b) => String(b.data.updatedAt || "").localeCompare(String(a.data.updatedAt || "")));
-		return sessions;
+		return (await this.getSessionStore()).list(false);
 	},
 
-	async createSession() {
-		let store = await this.ensureConversationStore();
-		let now = new Date().toISOString();
-		let sessionKey = this.makeSessionStorageKey(now);
-		let data = {
+	async loadStoredSession(sessionID, firstUserOnly = false) {
+		const session = await (await this.getSessionStore()).load(sessionID, firstUserOnly);
+		if (session) session.sessionStorageGeneration = this.sessionStorageGeneration;
+		return session;
+	},
+
+	async loadReadingSession(document) {
+		const session = await (await this.getSessionStore()).loadReading(document.id);
+		if (session) session.sessionStorageGeneration = this.sessionStorageGeneration;
+		return session;
+	},
+
+	createSession(document = null) {
+		const now = new Date().toISOString();
+		const data = {
 			version: 1,
-			sessionID: sessionKey,
-			title: "",
+			sessionID: this.makeSessionStorageKey(now),
+			title: document?.title || "",
 			createdAt: now,
 			updatedAt: now,
-			sourceRefs: [],
+			...(document ? { document, autoTitleLocked: true } : {}),
 			messages: []
 		};
-		let attachment = await this.createConversationAttachment(store.item, data, this.getSessionFileName(sessionKey));
-		return { store, item: store.item, attachment, data };
-	},
-
-	async getNextSessionNumber(storeItem) {
-		let attachments = await this.getSessionAttachments(storeItem);
-		let maxNumber = 0;
-		for (let attachment of attachments) {
-			let number = this.parseSessionNumberFromAttachment(attachment);
-			if (number > maxNumber) maxNumber = number;
-		}
-		return maxNumber + 1;
-	},
-
-	getSessionFileName(number) {
-		if (typeof number === "string") {
-			return `${number}.json`;
-		}
-		return `${this.SESSION_FILE_PREFIX}${String(number).padStart(4, "0")}.json`;
+		return { data, revision: null, sessionStorageGeneration: this.sessionStorageGeneration };
 	},
 
 	parseSessionNumberFromAttachment(attachment) {
@@ -6073,15 +6480,12 @@ ZoteroCopilot = {
 		let rawText = await IOUtils.readUTF8(filePath).catch(() => "");
 		if (!rawText) return null;
 		try {
-			let data = this.normalizeSessionData(JSON.parse(rawText));
 			let number = this.parseSessionNumberFromAttachment(attachment);
 			let attachmentKey = String(attachment.getField?.("title") || "").replace(/\.json$/i, "");
-			if (!String(data.sessionID || "").trim()) {
-				data.sessionID = attachmentKey;
-			}
-			if (number && (!Number.isFinite(Number(data.number)) || Number(data.number) < 1)) {
-				data.number = number;
-			}
+			const parsed = JSON.parse(rawText);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+			let data = this.normalizeSessionData({ ...parsed,
+				sessionID: parsed.sessionID || attachmentKey, number: parsed.number || number });
 			if (!String(data.title || "").trim()) {
 				data.title = `会话 ${data.number || number || 1}`;
 			}
@@ -6126,8 +6530,10 @@ ZoteroCopilot = {
 			this.log(`Invalid conversation JSON for item ${item.id}: ${e}`);
 			return null;
 		}
+		if (!data || typeof data !== "object" || Array.isArray(data)) return null;
 		data = this.normalizeSessionData({
 			...data,
+			sessionID: data.sessionID || `legacy-${item.key || item.id}`,
 			title: String(data.title || item.getField("title") || "").trim()
 		});
 		return { item, attachment, data };
@@ -6143,47 +6549,40 @@ ZoteroCopilot = {
 		});
 	},
 
-	saveSession(session) {
-		return this.queueSessionSave(session, () => this.writeSession(session));
+	saveSession(session, change = null) {
+		return this.queueSessionSave(session, () => this.writeSession(session, change));
 	},
 
-	async writeSession(session) {
-		let store = session.store || await this.ensureConversationStore();
-		session.data = this.normalizeSessionData(session.data);
-		session.data.updatedAt = session.data.updatedAt || new Date().toISOString();
-		session.item = store.item;
-		if (!session.attachment) {
-			let sessionKey = String(session.data.sessionID || "").trim() || this.makeSessionStorageKey(session.data.createdAt);
-			session.data.sessionID = sessionKey;
-			session.attachment = await this.createConversationAttachment(store.item, session.data, this.getSessionFileName(sessionKey));
+	async writeSession(session, change) {
+		const store = await this.getSessionStore();
+		if (session.deleted || this.changingSessionStorage || session.sessionStorageGeneration !== this.sessionStorageGeneration) {
+			throw new Error("会话已关闭，请重新打开后再试");
 		}
-		else {
-			let filePath = await this.getAttachmentFilePath(session.attachment);
-			if (!filePath) {
-				let sessionKey = String(session.data.sessionID || "").trim() || this.makeSessionStorageKey(session.data.createdAt);
-				session.data.sessionID = sessionKey;
-				session.attachment = await this.createConversationAttachment(store.item, session.data, this.getSessionFileName(sessionKey));
+		if (session.dirtyFrom !== undefined) change = { from: Math.min(session.dirtyFrom, change?.from ?? session.dirtyFrom) };
+		try {
+			if (session.revision === null) {
+				const saved = await store.create(session.data);
+				if (!saved) throw new Error("空白会话不能保存");
+				if (saved.data.sessionID !== session.data.sessionID) throw new Error("请重新打开这篇文献的阅读笔记后再试");
+				session.revision = saved.revision;
 			}
-			else {
-				await IOUtils.writeUTF8(filePath, JSON.stringify(session.data, null, 2));
-				await session.attachment.saveTx();
-			}
+			else session.revision = await store.save(session, change);
+			delete session.dirtyFrom;
 		}
-		session.store = store;
+		catch (error) {
+			if (change) session.dirtyFrom = change.from;
+			throw error;
+		}
 	},
 
-	async deleteSessionAttachment(session) {
-		let attachment = session?.attachment;
-		if (!attachment) return;
-		if (typeof attachment.eraseTx === "function") {
-			await attachment.eraseTx();
-			return;
-		}
-		if (typeof Zotero.Items?.eraseTx === "function") {
-			await Zotero.Items.eraseTx([attachment.id]);
-			return;
-		}
-		throw new Error("Unsupported Zotero deletion API");
+	deleteStoredSession(session) {
+		const generation = this.sessionStorageGeneration;
+		return this.queueSessionSave(session, async () => {
+			const store = await this.getSessionStore();
+			if (this.changingSessionStorage || generation !== this.sessionStorageGeneration) throw new Error("对话存储位置已变更，请重试");
+			await store.remove(session.data.sessionID, session.revision);
+			session.deleted = true;
+		});
 	},
 
 	async getConversationAttachment(item) {
@@ -6197,32 +6596,6 @@ ZoteroCopilot = {
 			}
 		}
 		return null;
-	},
-
-	async createConversationAttachment(parentItem, data, fileName = this.CONVERSATION_FILE_NAME) {
-		let tempDir = PathUtils.join(
-			PathUtils.tempDir,
-			`zotero-copilot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-		);
-		await IOUtils.makeDirectory(tempDir, { createAncestors: true });
-		let tempPath = PathUtils.join(tempDir, fileName);
-		await IOUtils.writeUTF8(tempPath, JSON.stringify(data, null, 2));
-		try {
-			let attachment = await Zotero.Attachments.importFromFile({
-				file: tempPath,
-				libraryID: parentItem.libraryID,
-				parentItemID: parentItem.id,
-				contentType: "application/json",
-				charset: "utf-8"
-			});
-			attachment.setField?.("title", fileName);
-			await attachment.saveTx();
-			return attachment;
-		}
-		finally {
-			await IOUtils.remove(tempPath).catch(() => {});
-			await IOUtils.remove(tempDir, { recursive: true }).catch(() => {});
-		}
 	},
 
 	makeID(prefix) {
@@ -6337,7 +6710,7 @@ ZoteroCopilot = {
 			{
 				id: "get_article_content",
 				label: "获取文章内容",
-				description: "读取文章正文；没有 MinerU 解析结果时会先解析。",
+				description: "读取文章正文。缺少解析结果时，先确认是否上传 PDF 到 MinerU。",
 				enabled: !!config.enabledTools.get_article_content,
 				available: !!mineru,
 				unavailableReason: "需要已加载 zotero-mineru 插件"

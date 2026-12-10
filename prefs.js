@@ -4,6 +4,7 @@ pref("extensions.zotero-copilot.llmModel", "");
 pref("extensions.zotero-copilot.llmRequestJSON", "");
 pref("extensions.zotero-copilot.chatCollectionKey", "");
 pref("extensions.zotero-copilot.chatStoreItemKey", "");
+pref("extensions.zotero-copilot.sessionStorageDirectory", "");
 pref("extensions.zotero-copilot.llmProvidersJSON", "");
 pref("extensions.zotero-copilot.llmProfilesJSON", "");
 pref("extensions.zotero-copilot.activeLLMProfileID", "");

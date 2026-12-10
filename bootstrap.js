@@ -29,8 +29,8 @@ function resolveKatexRuntime(scope) {
 	return null;
 }
 
-function install() {
-	log("Installed 0.3.32");
+function install({ version } = {}) {
+	log(version ? `Installed ${version}` : "Installed");
 }
 
 async function startup({ id, version, rootURI }) {
@@ -120,7 +120,9 @@ async function startup({ id, version, rootURI }) {
 	Services.scriptloader.loadSubScript(rootURI + "markdown/core.js");
 	Services.scriptloader.loadSubScript(rootURI + "markdown/render.js");
 	Services.scriptloader.loadSubScript(rootURI + "markdown/copy.js");
+	Services.scriptloader.loadSubScript(rootURI + "session-store.js");
 	Services.scriptloader.loadSubScript(rootURI + "copilot.js");
+	Services.scriptloader.loadSubScript(rootURI + "reading-notes.js");
 	ZoteroCopilot.init({ id, version, rootURI });
 	ZoteroCopilot.addToAllWindows();
 	await ZoteroCopilot.main();
@@ -134,9 +136,9 @@ function onMainWindowUnload({ window }) {
 	ZoteroCopilot?.removeFromWindow(window);
 }
 
-function shutdown() {
-	log("Shutting down 0.3.32");
-	ZoteroCopilot.removeFromAllWindows();
+async function shutdown({ version } = {}) {
+	log(version ? `Shutting down ${version}` : "Shutting down");
+	await ZoteroCopilot?.shutdown();
 	ZoteroCopilot = undefined;
 	ZoteroCopilotKaTeX = undefined;
 	ZoteroCopilotMarked = undefined;
@@ -144,6 +146,6 @@ function shutdown() {
 	delete globalThis.ZoteroCopilotMarked;
 }
 
-function uninstall() {
-	log("Uninstalled 0.3.32");
+function uninstall({ version } = {}) {
+	log(version ? `Uninstalled ${version}` : "Uninstalled");
 }

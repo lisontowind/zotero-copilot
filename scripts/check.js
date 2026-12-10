@@ -5,7 +5,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const root = path.join(__dirname, "..");
-const runtimeFiles = ["bootstrap.js", "copilot.js", "preferences.js", "prefs.js"];
+const runtimeFiles = ["bootstrap.js", "copilot.js", "session-store.js", "reading-notes.js", "preferences.js", "prefs.js"];
 const scripts = fs.readdirSync(__dirname).filter((file) => file.endsWith(".js")).map((file) => "scripts/" + file);
 const markdown = fs.readdirSync(path.join(root, "markdown")).filter((file) => file.endsWith(".js")).map((file) => "markdown/" + file);
 
@@ -21,6 +21,7 @@ for (const file of [
 	"mineru-reading-harness.js",
 	"markdown-copy-harness.js",
 	"chat-runtime-harness.js",
+	"session-store-harness.js",
 	"preferences-model-picker-harness.js"
 ]) {
 	run([path.join("scripts", file)]);

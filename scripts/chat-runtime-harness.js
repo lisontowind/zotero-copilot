@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const test = require("node:test");
 
 const source = fs.readFileSync(path.join(__dirname, "..", "copilot.js"), "utf8");
+const readingSource = fs.readFileSync(path.join(__dirname, "..", "reading-notes.js"), "utf8");
 const llm = { apiBaseURL: "https://example.invalid/v1", apiKey: "test", model: "test", requestJSON: "" };
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -103,6 +104,306 @@ test("the supplied window takes precedence and an empty selection falls back to 
 	assert.equal(c.getActiveLibraryID(), 3);
 });
 
+test("reader attachments use their parent item and missing group items can reconnect", () => {
+	const { c, scope } = runtime();
+	vm.runInContext(readingSource, scope, { filename: "reading-notes.js" });
+	const parent = { key: "ARTICLE1", libraryID: 9, isRegularItem: () => true };
+	const pdf = { key: "PDF00001", libraryID: 9, parentID: 2, parentItem: parent, isPDFAttachment: () => true };
+	c.getCurrentReaderPDFAttachment = () => pdf;
+	c.getSelectedItem = () => ({ key: "UNRELATED", libraryID: 1, isRegularItem: () => true });
+	c.getItemLabel = (item) => item.key;
+	scope.Zotero.Libraries = { userLibraryID: 1, get: () => ({ libraryType: "group" }) };
+	scope.Zotero.Groups = { getGroupIDFromLibraryID: () => 26, getLibraryIDFromGroupID: () => 9 };
+	scope.Zotero.Items = { getByLibraryAndKey: (library, key) => library === 9 && key === parent.key ? parent : null };
+	const document = c.getReadingDocument({});
+	assert.equal(document.id, "group:26:ARTICLE1");
+	assert.equal(c.getReadingItem(document), parent);
+	parent.deleted = true;
+	assert.equal(c.getReadingItem(document), null);
+	parent.deleted = false;
+	assert.equal(c.getReadingItem(document), parent);
+	c.getCurrentReaderPDFAttachment = () => ({ ...pdf, parentID: null, parentItem: null });
+	assert.equal(c.getReadingDocument({}).id, "group:26:PDF00001");
+});
+
+test("the current document is an optional source and its snapshot is reused", async () => {
+	const { c, scope } = runtime();
+	vm.runInContext(readingSource, scope, { filename: "reading-notes.js" });
+	const state = { readingDocument: {}, window: {} };
+	const sourceRef = { sourceID: "article", textSnapshot: "extracted text" };
+	let extractions = 0;
+	c.getReadingItem = () => ({});
+	c.getConversationRuntimeConfig = () => ({ regularItemContextMode: "fulltext" });
+	c.resolveContextSource = async () => { extractions++; return { ok: true, sourceRef }; };
+	assert.equal((await c.withReadingSource(state, []))[0], sourceRef);
+	assert.equal((await c.withReadingSource(state, [sourceRef])).length, 1);
+	state.readingSourceDisabled = true;
+	assert.equal((await c.withReadingSource(state, [])).length, 0);
+	assert.equal(extractions, 1);
+});
+
+test("declining MinerU still uses local text and lets the next reading turn ask again", async () => {
+	const { c, scope } = runtime();
+	vm.runInContext(readingSource, scope, { filename: "reading-notes.js" });
+	const state = { readingDocument: {}, window: {} };
+	const sourceRef = { sourceID: "article", textSnapshot: "local text" };
+	const firstTurn = { fromChat: true };
+	c.getReadingItem = () => ({});
+	c.getConversationRuntimeConfig = () => ({ regularItemContextMode: "full" });
+	c.resolveContextSource = async (_item, _window, confirmation) => {
+		confirmation.approved = false;
+		return { ok: true, sourceRef };
+	};
+	assert.equal((await c.withReadingSource(state, [], firstTurn))[0], sourceRef);
+	assert.equal(firstTurn.approved, false);
+	assert.equal(state.readingSource, undefined);
+});
+
+test("the reading manager can open a note whose Zotero item is missing", async () => {
+	const { c, scope } = runtime();
+	vm.runInContext(readingSource, scope, { filename: "reading-notes.js" });
+	const missing = { id: "personal:MISSING1", itemKey: "MISSING1", title: "Missing article" };
+	const available = { id: "personal:ARTICLE1", itemKey: "ARTICLE1", title: "Existing article" };
+	const state = { sessionMode: "manager", managerSearch: { value: "article" }, managerFilter: { value: "missing" },
+		managerList: { replaceChildren(...rows) { this.rows = rows; } }, readingNotes: [missing, available].map(document => ({
+			data: { document, updatedAt: "2026-12-08T00:00:00.000Z" }
+		})) };
+	c.html = (_doc, _tag, options) => ({ ...options, children: [], appendChild(child) { this.children.push(child); },
+		addEventListener(_event, handler) { this.activate = handler; } });
+	c.getReadingItem = document => document === available ? {} : null;
+	c.getItemLabel = () => available.title;
+	c.getReadingDocument = () => available;
+	c.watchReadingSelection = () => {};
+	c.showReadingDocument = async (_view, document) => { state.opened = document; };
+	c.renderReadingManager(state);
+	const [row] = state.managerList.rows;
+	assert.equal(state.managerList.rows.length, 1);
+	assert.equal(row.children[0].textContent, missing.title);
+	assert.match(row.children[1].textContent, /原条目不可用/);
+	await row.children[2].children[0].activate();
+	assert.equal(state.sessionMode, "reading");
+	assert.equal(state.opened, missing);
+	assert.equal(state.readingSelectionID, available.id);
+});
+
+test("opening the sidebar after an upgrade refreshes its existing stylesheet", () => {
+	const { c } = runtime();
+	c.ensureKatexRuntime = () => {};
+	c.ensureKatexAssets = () => {};
+	const style = { isConnected: true, textContent: ".zc-source-list { flex-wrap:wrap; }" };
+	const doc = { getElementById: () => style };
+	c.ensureDocumentStyle(doc);
+	assert.equal(style.textContent, c.getViewCSS());
+});
+
+test("the source list reports the number of hidden entries and updates after a resize", () => {
+	const { c } = runtime();
+	const classes = new Set();
+	const more = {
+		hidden: true, expanded: "false",
+		getAttribute() { return this.expanded; },
+		setAttribute(_name, value) { this.expanded = value; }
+	};
+	const chips = {
+		children: Array.from({ length: 11 }, (_, index) => ({
+			hidden: false,
+			getBoundingClientRect: () => ({ left: index * 106, right: index * 106 + 100 })
+		})),
+		get childElementCount() { return this.children.length; },
+		get clientWidth() { return list.clientWidth - (!more.hidden && !classes.has("is-measuring") ? 60 : 0); },
+		get scrollWidth() { return Math.max(this.clientWidth, this.childElementCount * 106 - 6); },
+		getBoundingClientRect() { return { left: 0, right: this.clientWidth }; }
+	};
+	const list = { clientWidth: 280, children: [chips, more], classList: {
+		add: (name) => classes.add(name),
+		remove: (name) => classes.delete(name),
+		toggle: (name, active) => active ? classes.add(name) : classes.delete(name)
+	} };
+	const visibleCount = () => chips.children.filter(chip => !chip.hidden).length;
+	c.layoutSourceList(list);
+	assert.equal(more.textContent, "还有 9 条");
+	assert.equal(more.title, "展开已折叠的文献");
+	assert.equal(more.hidden, false);
+	assert.equal(visibleCount(), 2);
+	more.expanded = "true";
+	c.layoutSourceList(list);
+	assert.equal(more.textContent, "收起文献");
+	assert.equal(more.title, "收起文献列表");
+	assert.equal(classes.has("is-expanded"), true);
+	assert.equal(visibleCount(), 11);
+	more.expanded = "false";
+	c.layoutSourceList(list);
+	assert.equal(visibleCount(), 2);
+	list.clientWidth = 380;
+	c.layoutSourceList(list);
+	assert.equal(visibleCount(), 3);
+	assert.equal(more.textContent, "还有 8 条");
+	list.clientWidth = 1300;
+	c.layoutSourceList(list);
+	assert.equal(more.hidden, true);
+	assert.equal(visibleCount(), 11);
+});
+
+test("mode buttons and the current session occupy separate rows, with actions behind one button", () => {
+	const { c, scope } = runtime();
+	vm.runInContext(readingSource, scope, { filename: "reading-notes.js" });
+	const doc = {
+		createElementNS(_namespace, tag) {
+			return {
+				tag, children: [], attrs: {},
+				get firstElementChild() { return this.children[0]; },
+				addEventListener() {},
+				setAttribute(name, value) { this.attrs[name] = String(value); if (name === "hidden") this.hidden = true; },
+				insertBefore(child, next) {
+					if (child.parentNode) child.parentNode.children.splice(child.parentNode.children.indexOf(child), 1);
+					child.parentNode = this;
+					this.children.splice(next === null ? this.children.length : this.children.indexOf(next), 0, child);
+					return child;
+				},
+				appendChild(child) { return this.insertBefore(child, null); },
+				append(...children) { children.forEach(child => this.appendChild(child)); }
+			};
+		}
+	};
+	const state = { ...c.buildViewUI(doc), sessionMode: "independent", currentSession: {} };
+	assert.deepEqual(Array.from(state.modeRow.children, button => button.textContent), ["独立会话", "阅读笔记", "管理笔记"]);
+	assert.equal(state.modeRow.parentNode.parentNode, state.sessionRow.parentNode);
+	assert.equal(state.sessionSelect.parentNode, state.sessionRow);
+	assert.equal(state.sessionActions.parentNode, state.sessionRow);
+	assert.equal(state.profileSettingsButton.parentNode, state.modeRow.parentNode);
+	for (const button of [state.newChatButton, state.sessionSettingsButton]) {
+		assert.equal(button.children[0].tag, "svg");
+		assert.equal(button.children[0].attrs["aria-hidden"], "true");
+		assert.equal(button.children[0].attrs.class, undefined);
+	}
+	assert.equal(state.composerSubmit.children.at(-2), state.status);
+	assert.equal(state.composerSubmit.children.at(-1), state.sendButton);
+	assert.equal(state.status.attrs.role, "status");
+	state.status.classList = { toggle() {} };
+	c.setStatus(state, "正在保存会话，请稍候");
+	assert.equal(state.status.title, state.status.textContent);
+	assert.deepEqual(Array.from(state.sessionActionsMenu.children, button => button.textContent), ["重命名", "复制会话", "删除会话"]);
+	c.updateReadingControls(state);
+	c.setSessionActionsOpen(state, true);
+	assert.equal(state.sessionActionsMenu.hidden, false);
+	assert.equal(state.sessionSettingsButton.attrs["aria-expanded"], "true");
+	state.sessionMode = "reading";
+	c.updateReadingControls(state);
+	assert.equal(state.modeButtons.reading.attrs["aria-pressed"], "true");
+	assert.equal(state.sessionActionsMenu.hidden, true);
+	assert.equal(state.readingDocumentLabel.hidden, false);
+	state.sessionMode = "manager";
+	c.updateReadingControls(state);
+	assert.equal(state.sessionRow.hidden, true);
+	assert.equal(state.readingManager.hidden, false);
+	assert.equal(state.composerResizeBar.hidden, true);
+	assert.equal(state.root.children.at(-1), state.status);
+	assert.ok(!state.profileSettingsButton.parentNode.hidden);
+	state.sessionMode = "independent";
+	c.updateReadingControls(state);
+	assert.equal(state.composerSubmit.children.at(-2), state.status);
+});
+
+test("choosing a new storage directory keeps the source and only activates a verified database", async () => {
+	const { c, scope } = runtime();
+	const dataDirectory = "C:\\Zotero";
+	const defaultFolder = path.win32.join(dataDirectory, "zotero-copilot");
+	const targetFolder = "D:\\Reading";
+	const brokenFolder = "E:\\Wrong";
+	const filename = "zotero-copilot.sqlite";
+	const pick = name => path.win32.join(name, filename);
+	const databases = new Map([[pick(defaultFolder), "current history"], [pick(brokenFolder), "invalid"]]);
+	const preferences = new Map();
+	let sourceClosed = false;
+	scope.PathUtils = { ...path.win32, parent: path.win32.dirname };
+	scope.Zotero.isWin = true;
+	scope.Zotero.DataDirectory = { dir: dataDirectory };
+	scope.Zotero.Prefs.get = key => preferences.get(key);
+	scope.Zotero.Prefs.set = (key, value) => preferences.set(key, value);
+	scope.Zotero.DBConnection = class { constructor(database) { this.path = database; } };
+	scope.ZoteroCopilotSessionStore = class {
+		constructor(connection) { this.connection = connection; }
+		async verify() { if (databases.get(this.connection.path) === "invalid") throw new Error("invalid database"); }
+		async initialize() {}
+		async close() {}
+	};
+	scope.IOUtils = {
+		async exists(file) { return databases.has(file); },
+		async move(from, to, { noOverwrite }) {
+			assert.equal(noOverwrite, true);
+			assert.equal(databases.has(to), false);
+			databases.set(to, databases.get(from));
+			databases.delete(from);
+		},
+		async remove(file) { databases.delete(file); }
+	};
+	c.sessionStorePromise = Promise.resolve({
+		async copyTo(temp) { databases.set(temp, databases.get(pick(defaultFolder))); },
+		async close() { sourceClosed = true; }
+	});
+	await assert.rejects(c.setSessionStorageDirectory(brokenFolder, { openExisting: true }), /invalid database/);
+	assert.equal(c.getSessionStorePath(), pick(defaultFolder));
+	assert.equal(sourceClosed, false);
+	await assert.rejects(c.setSessionStorageDirectory(brokenFolder), /目标文件状态有变/);
+	assert.equal(databases.get(pick(brokenFolder)), "invalid");
+	assert.equal(await c.setSessionStorageDirectory(targetFolder), true);
+	assert.equal(c.getSessionStorePath(), pick(targetFolder));
+	assert.equal(databases.get(pick(defaultFolder)), "current history");
+	assert.equal(databases.get(pick(targetFolder)), "current history");
+	assert.equal(sourceClosed, true);
+	assert.equal(c.sessionStorageGeneration, undefined);
+	await c.setSessionStorageDirectory(dataDirectory, { openExisting: true });
+	assert.equal(c.getSessionStorePath(), pick(defaultFolder));
+	assert.equal(c.sessionStorageGeneration, 1);
+});
+
+test("the old default database and automatic restore backups move into the plugin folder", async () => {
+	const { c, scope } = runtime();
+	const dataDirectory = "C:\\Zotero";
+	const folder = path.win32.join(dataDirectory, "zotero-copilot");
+	const oldPath = path.win32.join(dataDirectory, "zotero-copilot.sqlite");
+	const newPath = path.win32.join(folder, "zotero-copilot.sqlite");
+	const backupName = "zotero-copilot-before-restore-backup-1234-abcd.json";
+	const oldBackup = path.win32.join(dataDirectory, backupName);
+	const files = new Map([[oldPath, "existing chats"], [`${oldPath}-wal`, "pending"], [oldBackup, "previous chats"]]);
+	const events = [];
+	scope.PathUtils = { ...path.win32, parent: path.win32.dirname, filename: path.win32.basename };
+	scope.Zotero.DataDirectory = { dir: dataDirectory };
+	scope.Zotero.DBConnection = class {};
+	scope.ZoteroCopilotSessionStore = class {
+		async verify() { events.push("verify"); }
+		async checkpointForMove() { events.push("checkpoint"); }
+		async close() { events.push("close"); }
+	};
+	scope.IOUtils = {
+		async makeDirectory(directory) { assert.equal(directory, folder); },
+		async exists(file) { return files.has(file); },
+		async stat(file) { return { type: "regular", size: files.get(file).length }; },
+		async getChildren(directory) { assert.equal(directory, dataDirectory); return Array.from(files.keys()); },
+		async move(from, to, options) {
+			assert.equal(options.noOverwrite, true);
+			assert.equal(files.has(to), false);
+			events.push("move");
+			files.set(to, files.get(from));
+			files.delete(from);
+		}
+	};
+	assert.equal(c.getSessionStorePath(), newPath);
+	assert.equal(c.getSessionStorePath(dataDirectory), newPath);
+	await assert.rejects(c.prepareDefaultSessionStorage(newPath), /未合并的日志/);
+	assert.equal(files.get(oldPath), "existing chats");
+	assert.equal(files.has(newPath), false);
+	files.delete(`${oldPath}-wal`);
+	await c.prepareDefaultSessionStorage(newPath);
+	assert.deepEqual(events.slice(-5), ["verify", "checkpoint", "close", "move", "move"]);
+	assert.equal(files.get(newPath), "existing chats");
+	assert.equal(files.get(path.win32.join(folder, backupName)), "previous chats");
+	assert.equal(files.has(oldPath), false);
+	assert.equal(files.has(oldBackup), false);
+	await c.prepareDefaultSessionStorage(newPath);
+	assert.equal(files.get(newPath), "existing chats");
+});
+
 function chatRig(options) {
 	const rig = runtime(options);
 	const { c } = rig;
@@ -125,8 +426,9 @@ function chatRig(options) {
 		message: { messageID: c.makeID("assistant"), role: "assistant", content: "", reasoning: "" },
 		node: { remove() {} }, stopWaiting() {}, contentRender: {}, reasoningRender: null
 	});
+	rig.originalWriteSession = c.writeSession;
 	c.writeSession = async (entry) => { persisted = clone(entry.data); rig.saved.push(clone(entry.data)); };
-	c.loadSessionAttachment = async () => ({ ...session, data: clone(persisted) });
+	c.loadStoredSession = async () => session.deleted ? null : ({ ...session, data: clone(persisted) });
 	rig.originalRefreshSessions = c.refreshSessions;
 	c.refreshSessions = async () => {
 		state.currentSession = { ...session, data: clone(persisted) };
@@ -148,6 +450,108 @@ function assertIdle(state) {
 	assert.equal(state.currentStreaming, null);
 	assert.equal(state.requestAbortController, null);
 }
+
+test("saving a message edit defers PDF uploads until the next send", async () => {
+	const { c, scope, state, session, persisted } = chatRig();
+	const calls = [];
+	const pdf = { libraryID: 1, key: "PDF1", isAttachment: () => true, isPDFAttachment: () => true,
+		getField: () => "Paper", attachmentText: "Zotero text" };
+	scope.Zotero.Items = { getByLibraryAndKey: () => pdf };
+	state.window.confirm = () => { calls.push("confirm"); return true; };
+	state.window.ZoteroMineru = { getSettings: () => ({ apiToken: "test" }),
+		parseAttachmentWithMineru: async () => { calls.push("parse"); return { markdownText: "MinerU text" }; } };
+	state.sessionRuntimeOptions = new Map();
+	state.pendingSourceRefs = [];
+	state.editTargetMessageID = "previous";
+	state.editTargetRole = "user";
+	session.data.messages = [{ messageID: "previous", role: "user", content: "Previous question" }];
+	c.findMineruMarkdownAttachment = () => null;
+	c.renderPendingSources = () => {};
+	c.renderMessages = () => {};
+	state.input.value = "Edited question";
+	await c.addPendingItemsToComposer(state, [pdf]);
+	await c.handleSend(state);
+	assert.deepEqual(calls, []);
+	assert.equal(persisted().messages[0].sourceRefs[0].pendingResolution, "pdf");
+	state.input.value = "Follow-up";
+	c.requestChatCompletion = async ({ session: data }) => {
+		calls.push("model");
+		assert.equal(data.messages[0].sourceRefs[0].textSnapshot, "MinerU text");
+		return "Answer";
+	};
+	await c.handleSend(state);
+	assert.deepEqual(calls, ["confirm", "parse", "model"]);
+	assert.equal(persisted().messages[0].sourceRefs[0].pendingResolution, undefined);
+	assertIdle(state);
+});
+
+test("empty chats stay out of history until a first message is saved", async () => {
+	const { c, state, session, statuses, originalWriteSession } = chatRig();
+	state.sessionMode = "independent";
+	state.independentSessionID = session.data.sessionID;
+	c.renderPendingSources = () => {};
+	c.writeSession = originalWriteSession;
+	c.generateSessionTitle = async () => null;
+	let diskAvailable = false, creates = 0, requests = 0;
+	let stored = null;
+	c.getSessionStore = async () => ({
+		async create(data) {
+			creates++;
+			assert.equal(data.messages.length, 1);
+			if (!diskAvailable) throw new Error("disk unavailable");
+			stored = clone(data);
+			return { data: stored, revision: 0 };
+		},
+		async save(entry) { stored = clone(entry.data); return entry.revision + 1; }
+	});
+	c.requestChatCompletion = async () => { requests++; throw new Error("model offline"); };
+	state.input.value = "unsent draft";
+	await c.handleNewChat(state);
+	assert.equal(state.input.value, "");
+	assert.equal(state.currentSession, null);
+	assert.equal(state.independentSessionID, null);
+	assert.equal(creates, 0);
+	assert.equal(state.sessions.length, 1);
+	state.input.value = "   ";
+	await c.handleSend(state);
+	assert.equal(creates, 0);
+	state.input.value = "unsaved question";
+	await c.handleSend(state);
+	assert.equal(state.currentSession.revision, null);
+	assert.equal(state.sessions.length, 1);
+	assert.equal(stored, null);
+	assert.equal(requests, 0);
+	assert.match(statuses.at(-1).message, /disk unavailable/);
+	await c.handleNewChat(state);
+	assert.equal(state.sessions.length, 1);
+	diskAvailable = true;
+	state.input.value = "saved question";
+	await c.handleSend(state);
+	assert.equal(creates, 2);
+	assert.equal(requests, 1);
+	assert.equal(stored.messages[0].content, "saved question");
+	assert.equal(state.sessions.length, 2);
+	assert.equal(state.sessions[0].data.sessionID, state.independentSessionID);
+	assert.equal(state.sessions[0].data.messages, undefined);
+});
+
+test("deleting the only message removes the stored chat and leaves the current view ready for a new one", async () => {
+	for (const mode of ["independent", "reading"]) {
+		const { c, state, session } = chatRig();
+		state.sessionMode = mode;
+		state.window.confirm = () => true;
+		session.revision = 0;
+		session.data.messages = [{ messageID: "only-message", role: "user", content: "Hello" }];
+		const removed = [];
+		c.renderPendingSources = () => {};
+		c.showReadingDocument = async view => { view.currentSession = null; };
+		c.getSessionStore = async () => ({ async remove(id, revision) { removed.push({ id, revision }); } });
+		await c.deleteLastMessage(state, "only-message");
+		assert.deepEqual(removed, [{ id: session.data.sessionID, revision: 0 }]);
+		assert.equal(state.currentSession, null);
+		assert.equal(state.sessions.length, 0);
+	}
+});
 
 test("initial save failure restores controls without starting a model request", async () => {
 	const { c, state, session, send, statuses } = chatRig();
@@ -333,7 +737,7 @@ test("a generated title never replaces a manual rename or revives a deleted sess
 			state.currentSession.data.title = "My title";
 			await c.saveSession(state.currentSession);
 		}
-		else session.attachment.deleted = true;
+		else session.deleted = true;
 		const writes = rig.saved.length;
 		title.resolve("Generated title");
 		await applied.promise;
@@ -359,8 +763,8 @@ test("a manual rename arriving during title I/O is preserved", async () => {
 		const { c, state, session, send } = rig;
 		await send();
 		const gate = deferred(), started = deferred();
-		const originalRead = c.loadSessionAttachment, originalWrite = c.writeSession;
-		if (phase === "read") c.loadSessionAttachment = async (...args) => {
+		const originalRead = c.loadStoredSession, originalWrite = c.writeSession;
+		if (phase === "read") c.loadStoredSession = async (...args) => {
 			const entry = await originalRead(...args);
 			started.resolve(); await gate.promise; return entry;
 		};

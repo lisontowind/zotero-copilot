@@ -30,6 +30,8 @@ $includePaths = @(
 	"manifest.json",
 	"bootstrap.js",
 	"copilot.js",
+	"session-store.js",
+	"reading-notes.js",
 	"preferences.js",
 	"preferences.xhtml",
 	"preferences.css",

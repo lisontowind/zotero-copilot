@@ -155,6 +155,22 @@
 	margin-top: 18px;
 }
 
+.copilot-storage-path {
+	width: 100%;
+	box-sizing: border-box;
+	margin-top: 5px;
+	padding: 7px 9px;
+	border: 1px solid var(--cp-border);
+	border-radius: 8px;
+	background: Field;
+	color: FieldText;
+	font: 12px/1.5 ui-monospace, Consolas, monospace;
+}
+
+.copilot-storage-actions { margin-top: 10px; }
+#copilot-storage > .copilot-pref-helper { margin: 10px 0 0; }
+#copilot-storage-status.is-error { color: #c13838; }
+
 #copilot-status {
 	min-height: 20px;
 	font-weight: 600;

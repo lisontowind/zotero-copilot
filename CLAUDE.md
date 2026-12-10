@@ -7,7 +7,7 @@ This repository contains a Zotero 8–10 plugin that adds a standalone Copilot s
 Current plugin identity:
 
 - Add-on ID: `zotero-copilot@example.com`
-- Current version: `0.3.33`
+- Current version: `0.3.45`
 - Author: `Lisontowind`
 - GitHub repo: `https://github.com/lisontowind/zotero-copilot`
 
@@ -171,27 +171,11 @@ Core sidebar elements:
 
 ### Storage Strategy
 
-Sessions are stored under one Zotero parent item with multiple JSON attachments.
+The default `zotero-copilot` subfolder of the Zotero data directory contains `zotero-copilot.sqlite` and automatic restore backups. The plugin checkpoints and closes an earlier database from the parent directory before moving it. The preferences pane can switch storage to a chosen directory. The `sessions` table keeps list metadata, the optional document identity, and a revision for concurrent edits. The `messages` table stores the ordered messages independently. The sidebar queries metadata to build lists and loads message bodies when opening a conversation.
 
-Current concepts:
+`session-store.js` holds the transactions for message updates, migration, backup and restore. `reading-notes.js` resolves Zotero item identities and implements the reading view and management panel. A reading conversation is unique to its document identity. A standalone PDF uses its own key, and attachments under a bibliographic item use their parent's key.
 
-- chat collection name: `Zotero Copilot Chats`
-- store item title: `Zotero Copilot Sessions`
-- tag: `#Zotero-Copilot-Chat`
-
-Main storage functions:
-
-- `ensureConversationStore()`
-- `findConversationStoreItem(collection)`
-- `getAllSessions()`
-- `loadSessionAttachment(storeItem, attachment)`
-- `saveSession(session)`
-- `createConversationAttachment(parentItem, data, fileName)`
-
-Session file naming:
-
-- current format: `xxxxxxxx-YYYYMMDD.json`
-- older formats are still read for compatibility
+On first use, `readLegacyConversations()` imports locally available JSON files as independent sessions. It reads the old tagged store, aggregate files, and older per-session items. The legacy Zotero attachments remain available as original copies.
 
 
 ### Message Model
@@ -255,6 +239,7 @@ MinerU attachment reading (v0.3.30):
 - `readAttachmentMarkdown(...)` is shared by context ingestion, article-content tools, and AI summaries. It returns `{ markdown, filePath, source }`.
 - HTML results prefer the same-directory, same-basename `.md` file. If missing, unreadable, or empty, read the `markdown` field from the HTML `mineru-source` JSON script. Never use rendered HTML as Markdown.
 - Existing results can be read without an enabled MinerU runtime. Context failures retain parsing/PDF fallback; article-content tools and summaries report read failures.
+- Queued PDFs and article summaries are resolved during a chat turn. The turn shares one confirmation before its first PDF upload to MinerU, and canceling skips all uploads in that turn.
 - Preserve source IDs, parser labels, cleanup, and per-entrypoint text limits.
 - Run `node scripts/mineru-reading-harness.js` for recognition, companion/embedded fallback, failures, context/tool/summary integration, and newly saved HTML results.
 
@@ -510,9 +495,9 @@ Default pref declarations.
 
 ## Current Status Summary
 
-As of version `0.3.33`:
+As of version `0.3.45`:
 
-- Plugin installs from `dist\\zotero-copilot-0.3.32.xpi` and packaging is done through `build.ps1`
+- `build.ps1` packages the current manifest version as `dist\\zotero-copilot-<version>.xpi`.
 - Zotero `8.0` through `10.0.*` are supported. Library tools prefer `getSelectedLibraryIDs()` on Zotero 10 and retain the singular fallback for Zotero 8/9; selections spanning libraries require an explicit single-library selection.
 - Send/stop failures restore the composer, background titles preserve later edits, and stale request callbacks cannot replace a newer turn
 - Outbound message context shares a serialized-character budget with source deduplication and trimming notices

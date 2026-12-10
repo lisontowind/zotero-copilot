@@ -1188,6 +1188,54 @@ var ZoteroCopilotPreferences = {
 		}
 	},
 
+	getSessionRuntime() {
+		return (Zotero.getMainWindows?.() || []).find(mainWindow => mainWindow.ZoteroCopilot)?.ZoteroCopilot;
+	},
+
+	renderStorageSettings() {
+		const path = this.$("copilot-storage-path");
+		if (!path) return;
+		const runtime = this.getSessionRuntime();
+		path.value = runtime?.getSessionStorePath() || "";
+		this.$("copilot-change-storage").disabled = !runtime;
+		this.$("copilot-open-storage").disabled = !runtime;
+	},
+
+	async changeStorageDirectory() {
+		const runtime = this.getSessionRuntime();
+		const { FilePicker } = ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
+		const picker = new FilePicker();
+		picker.init(window, "选择对话存储文件夹", picker.modeGetFolder);
+		picker.displayDirectory = PathUtils.parent(runtime.getSessionStorePath());
+		if (await picker.show() !== picker.returnOK) return;
+		const directory = picker.file;
+		const path = runtime.getSessionStorePath(directory);
+		if (runtime.sameSessionPath(path, runtime.getSessionStorePath())) return;
+		const openExisting = await IOUtils.exists(path);
+		if (openExisting && !window.confirm("这个文件夹已有对话数据库。切换后将显示该文件里的记录，当前数据库保留在原位置。继续吗？")) return;
+		const changed = await runtime.setSessionStorageDirectory(directory, { openExisting });
+		if (changed) this.$("copilot-storage-status").textContent = openExisting ? "已切换到现有数据库" : "已复制对话并启用新位置";
+	},
+
+	async handleStorageAction(action) {
+		const button = this.$("copilot-change-storage");
+		const open = this.$("copilot-open-storage");
+		const status = this.$("copilot-storage-status");
+		button.disabled = open.disabled = true;
+		status.textContent = "";
+		status.classList.remove("is-error");
+		try {
+			await action();
+		}
+		catch (error) {
+			status.textContent = error.message || String(error);
+			status.classList.add("is-error");
+		}
+		finally {
+			this.renderStorageSettings();
+		}
+	},
+
 	init() {
 		if (this.initialized) return;
 		this.initialized = true;
@@ -1205,6 +1253,16 @@ var ZoteroCopilotPreferences = {
 		this.loadPromptIntoForm(this.$("copilot-system-prompt-select")?.value || initialPromptID);
 		this.loadChatSettingsIntoForm();
 		this.syncTitleModelControls();
+		this.renderStorageSettings();
+		this.$("copilot-change-storage")?.addEventListener("click", () => this.handleStorageAction(() => this.changeStorageDirectory()));
+		this.$("copilot-open-storage")?.addEventListener("click", () => this.handleStorageAction(async () => {
+			const runtime = this.getSessionRuntime();
+			const directory = PathUtils.parent(runtime.getSessionStorePath());
+			if (runtime.sameSessionPath(directory, runtime.getDefaultSessionStorageDirectory())) {
+				await IOUtils.makeDirectory(directory, { createAncestors: true });
+			}
+			Zotero.File.pathToFile(directory).launch();
+		}));
 		let providerSelect = this.$("copilot-provider-select");
 		let modelSelect = this.$("copilot-model-select");
 		let titleModelSelect = this.$("copilot-title-model-select");
