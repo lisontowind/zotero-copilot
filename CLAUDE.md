@@ -2,12 +2,12 @@
 
 ## Overview
 
-This repository contains a Zotero 8–10 plugin that adds a standalone Copilot sidebar to the main Zotero window.
+This repository contains a Zotero 8–10 plugin that adds a Copilot page to the existing right-hand pane in the Zotero library and tabbed PDF reader.
 
 Current plugin identity:
 
 - Add-on ID: `zotero-copilot@example.com`
-- Current version: `0.3.45`
+- Current version: `0.3.46`
 - Author: `Lisontowind`
 - GitHub repo: `https://github.com/lisontowind/zotero-copilot`
 
@@ -71,8 +71,8 @@ The plugin keeps per-window UI state in:
 Each window state currently contains:
 
 - window/document references
-- toolbar button
-- sidebar panel and splitter
+- sidebar tabs in the library and PDF reader
+- shared chat view in the native pane
 - current session
 - session list
 - pending context chips
@@ -136,18 +136,12 @@ Important pref keys:
 
 ## UI Model
 
-The plugin does not use Zotero’s official item-pane section API for the main chat UI.
-
-Instead it injects:
-
-- a toolbar button into the main Zotero toolbar
-- a standalone right-side sidebar panel
-- a splitter between Zotero’s content area and the Copilot panel
+Copilot adds a tab and a full-height page to Zotero’s existing library and PDF panes. A single chat view moves between the two pages when an active Copilot tab follows a switch between the library and a PDF. Zotero controls pane visibility and sizing.
 
 Main UI entry points:
 
 - `addToWindow(window)`
-- `buildStandaloneSidebarUI(doc)`
+- `attachSidebar(state)`
 - `buildViewUI(doc)`
 - `attachViewListeners(state)`
 
@@ -406,13 +400,8 @@ Stop is better than earlier versions, but host transport semantics in Zotero sti
 
 ### 3. Sidebar injection
 
-The plugin uses manual DOM injection into Zotero’s main window.
+The plugin attaches to the built-in item-pane and reader context-pane content and navigation elements. Check their element IDs and tab notifications when verifying a new Zotero version. Test switching between Copilot, a native tab, and MinerU when both add-ons are installed.
 
-Key assumptions:
-
-- toolbar anchor exists
-- sidebar mount node exists
-- inserted splitter/panel structure remains compatible with Zotero 8–10
 
 ### 4. Rendered markdown / copy UX
 
@@ -495,7 +484,7 @@ Default pref declarations.
 
 ## Current Status Summary
 
-As of version `0.3.45`:
+As of version `0.3.46`:
 
 - `build.ps1` packages the current manifest version as `dist\\zotero-copilot-<version>.xpi`.
 - Zotero `8.0` through `10.0.*` are supported. Library tools prefer `getSelectedLibraryIDs()` on Zotero 10 and retain the singular fallback for Zotero 8/9; selections spanning libraries require an explicit single-library selection.

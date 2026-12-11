@@ -81,27 +81,18 @@ ZoteroCopilot = {
 
 	addToWindow(window) {
 		if (!window?.document || this.windows.has(window)) return;
-		let mount = this.findSidebarMount(window);
-		let toolbar = this.findToolbar(window);
-		if (!mount || !toolbar) {
-			this.log("Could not find sidebar mount point or toolbar");
-			return;
-		}
 		let doc = window.document;
 		this.ensureDocumentStyle(doc);
-		let ui = this.buildStandaloneSidebarUI(doc);
-		mount.appendChild(ui.splitter);
-		mount.appendChild(ui.panel);
-		let toolbarSeparator = this.buildToolbarSeparator(doc, toolbar);
-		this.insertToolbarButton(toolbar, ui.toolbarButton, toolbarSeparator);
+		let ui = this.buildViewUI(doc);
 
 		let state = {
 			window,
 			doc,
-			mount,
 			currentItem: this.getSelectedItem(window),
 			rawMarkdownMessageIDs: new Set(),
 			isOpen: false,
+			activeDock: null,
+			sidebarSelected: this.getBoolPref("sidebarOpen", false),
 			isSessionMenuOpen: false,
 			isProfileMenuOpen: false,
 			pendingSourceRefs: [],
@@ -125,14 +116,13 @@ ZoteroCopilot = {
 			isToolMenuOpen: false,
 			sessionRuntimeOptions: new Map(),
 			pendingToolMenuConfig: null,
-			ignoreToolMenuAutoCloseUntil: 0,
-			toolbarSeparator
+			ignoreToolMenuAutoCloseUntil: 0
 		};
 		this.windows.set(window, state);
 		this.attachViewListeners(state);
 		this.attachReadingListeners(state);
 		this.renderPendingSources(state);
-		this.setSidebarOpen(state, this.getBoolPref("sidebarOpen", false));
+		this.attachSidebar(state);
 		window.ZoteroCopilot = this;
 	},
 
@@ -144,10 +134,7 @@ ZoteroCopilot = {
 		try {
 			this.detachReadingListeners(state);
 			this.detachViewListeners(state);
-			state.toolbarSeparator?.remove();
-			state.toolbarButton?.remove();
-			state.panel?.remove();
-			state.splitter?.remove();
+			this.detachSidebar(state);
 			state.doc.getElementById("zotero-copilot-style")?.remove();
 			if (window.ZoteroCopilot === this) {
 				delete window.ZoteroCopilot;
@@ -157,23 +144,6 @@ ZoteroCopilot = {
 			Zotero.logError(e);
 		}
 		this.windows.delete(window);
-	},
-
-	findSidebarMount(window) {
-		let doc = window.document;
-		return doc.getElementById("zotero-context-pane")?.parentNode
-			|| doc.getElementById("zotero-item-pane")?.parentNode
-			|| doc.getElementById("zotero-item-pane-content")?.parentNode
-			|| null;
-	},
-
-	findToolbar(window) {
-		let doc = window.document;
-		return doc.getElementById("zotero-tb-sync")?.parentNode
-			|| doc.getElementById("zotero-tb-add")?.parentNode
-			|| doc.getElementById("zotero-tb-lookup")?.parentNode
-			|| doc.getElementById("zotero-items-toolbar")
-			|| null;
 	},
 
 	ensureDocumentStyle(doc) {
@@ -195,131 +165,172 @@ ZoteroCopilot = {
 		}
 	},
 
-	buildStandaloneSidebarUI(doc) {
-		let splitter = doc.createXULElement?.("splitter") || doc.createElement("splitter");
-		splitter.id = "zotero-copilot-splitter";
-		splitter.setAttribute("class", "zotero-copilot-splitter");
-		splitter.setAttribute("collapse", "after");
-		splitter.setAttribute("resizebefore", "closest");
-		splitter.setAttribute("resizeafter", "closest");
-
-		let panel = doc.createXULElement?.("vbox") || doc.createElement("div");
-		panel.id = "zotero-copilot-panel";
-		panel.setAttribute("class", "zotero-copilot-panel");
-		panel.setAttribute("width", "420");
-		panel.setAttribute("persist", "width");
-		panel.setAttribute("flex", "0");
-		if (panel.style) {
-			panel.style.width = "420px";
-			panel.style.flex = "0 0 auto";
-		}
-
-		let ui = this.buildViewUI(doc);
-		panel.appendChild(ui.root);
-
-		let toolbarButton = this.buildToolbarButton(doc);
-
-		return {
-			splitter,
-			panel,
-			toolbarButton,
-			...ui
+	attachSidebar(state) {
+		const { window, doc } = state;
+		const attach = () => {
+			const libraryContent = doc.getElementById("zotero-item-pane-content");
+			const libraryNav = doc.getElementById("zotero-view-item-sidenav");
+			const readerContent = doc.getElementById("zotero-context-pane-deck");
+			const readerNav = doc.getElementById("zotero-context-pane-sidenav");
+			if (!libraryContent || !libraryNav || !readerContent || !readerNav) return false;
+			state.libraryDock = this.createSidebarDock(state, libraryContent, libraryNav, "library");
+			state.readerDock = this.createSidebarDock(state, readerContent, readerNav, "reader");
+			state.sidebarTabObserver = Zotero.Notifier.registerObserver({
+				notify: (action, _type, ids) => {
+					if (["select", "load"].includes(action) && ids.includes(window.Zotero_Tabs?.selectedID)) {
+						this.updateSidebarDock(state);
+					}
+				}
+			}, ["tab"], "zotero-copilot-sidebar", 30);
+			this.updateSidebarDock(state);
+			return true;
 		};
-	},
-
-	buildToolbarButton(doc, { reader = false } = {}) {
-		let toolbarButton = doc.createXULElement?.("toolbarbutton") || this.html(doc, "button", {
-			type: "button"
+		if (attach()) return;
+		state.sidebarMountObserver = new window.MutationObserver(() => {
+			if (attach()) state.sidebarMountObserver.disconnect();
 		});
-		if (reader) {
-			toolbarButton.removeAttribute?.("id");
-			toolbarButton.dataset.zoteroCopilotReaderButton = "true";
-		}
-		else {
-			toolbarButton.id = "zotero-copilot-toolbar-button";
-		}
-		toolbarButton.setAttribute("class", `toolbarbutton-1 zotero-copilot-toolbar-button${reader ? " zotero-copilot-reader-toolbar-button" : ""}`);
-		toolbarButton.setAttribute("label", "");
-		toolbarButton.setAttribute("type", "button");
-		toolbarButton.setAttribute("tooltiptext", "打开或关闭 Copilot 侧栏");
-		toolbarButton.setAttribute("orient", "horizontal");
-		toolbarButton.setAttribute("image", this.rootURI + "icon16.svg");
-		toolbarButton.setAttribute("text", "");
-		toolbarButton.setAttribute("title", "打开或关闭 Copilot 侧栏");
-		if (!doc.createXULElement) {
-			let icon = this.html(doc, "img", {
-				className: "zc-toolbar-icon",
-				src: this.rootURI + "icon16.svg",
-				alt: "Copilot"
-			});
-			toolbarButton.appendChild(icon);
-		}
-		return toolbarButton;
+		state.sidebarMountObserver.observe(doc.documentElement, { childList: true, subtree: true });
 	},
 
-	buildToolbarSeparator(doc, toolbar = null) {
-		let candidates = [];
-		if (toolbar?.querySelectorAll) {
-			candidates = Array.from(toolbar.querySelectorAll("toolbarseparator, .toolbarseparator, .toolbarbutton-separator, [class*='separator']"));
+	detachSidebar(state) {
+		state.sidebarMountObserver?.disconnect();
+		if (state.sidebarTabObserver) Zotero.Notifier.unregisterObserver(state.sidebarTabObserver);
+		for (const dock of [state.libraryDock, state.readerDock].filter(Boolean)) {
+			dock.observer.disconnect();
+			dock.nav.removeEventListener("click", dock.onNativeTab, true);
+			dock.nav.removeEventListener("keydown", dock.onNativeTab, true);
+			if (state.activeDock === dock) this.setDockActive(dock, false);
+			dock.page.remove();
+			dock.wrapper.remove();
 		}
-		let template = candidates.find((node) => {
-			let label = `${String(node.localName || "")} ${String(node.className || "")} ${String(node.id || "")}`.toLowerCase();
-			return /separator/.test(label);
-		}) || null;
-		if (template?.cloneNode) {
-			let clone = template.cloneNode(true);
-			clone.removeAttribute?.("id");
-			return clone;
-		}
-		let separator = doc.createXULElement?.("toolbarseparator") || this.html(doc, "span", {
-			className: "zotero-copilot-toolbar-separator",
-			"aria-hidden": "true"
+	},
+
+	createSidebarDock(state, content, nav, kind) {
+		const { doc, window } = state;
+		const page = this.html(doc, "div", {
+			id: `zotero-copilot-page-${kind}`, className: "zc-sidebar-page", role: "tabpanel",
+			"aria-labelledby": `zotero-copilot-tab-${kind}`
 		});
-		separator.setAttribute?.("class", `${separator.getAttribute?.("class") || ""} zotero-copilot-toolbar-separator`.trim());
-		if (!doc.createXULElement) {
-			separator.textContent = "";
-		}
-		return separator;
+		page.hidden = true;
+		content.before(page);
+		const wrapper = this.html(doc, "div", { className: "pin-wrapper zc-sidebar-tab-wrapper" });
+		const button = this.html(doc, "button", {
+			id: `zotero-copilot-tab-${kind}`, className: "btn zc-sidebar-tab", type: "button", role: "tab", tabindex: "0",
+			title: "Copilot", "aria-label": "Copilot", "aria-selected": "false", "aria-controls": page.id
+		});
+		button.append(this.html(doc, "img", { src: this.rootURI + "icon16.svg", alt: "" }));
+		wrapper.append(button);
+		const placeTab = () => {
+			const locate = nav.querySelector('[data-action="locate"]')?.parentElement;
+			nav.insertBefore(wrapper, locate?.parentElement === nav ? locate : null);
+		};
+		placeTab();
+
+		const dock = { kind, host: content.parentElement, nav, page, wrapper, button };
+		button.addEventListener("click", () => {
+			if (state.activeDock === dock && dock.host.getAttribute("collapsed") === "true") {
+				this.expandSidebarDock(state, dock);
+				return;
+			}
+			this.setSidebarOpen(state, state.activeDock !== dock);
+		});
+		dock.onNativeTab = event => {
+			if (state.activeDock !== dock || (event.type === "click" ? event.button !== 0 : !["Enter", " "].includes(event.key))) return;
+			if (event.target.closest?.("[data-pane], .inherit-flex")) this.setSidebarOpen(state, false);
+		};
+		nav.addEventListener("click", dock.onNativeTab, true);
+		nav.addEventListener("keydown", dock.onNativeTab, true);
+		dock.observer = new window.MutationObserver(() => {
+			// Switching layouts rebuilds the reader sidenav; rendering can also reselect native tabs.
+			if (!nav.contains(wrapper)) placeTab();
+			if (state.activeDock !== dock) return;
+			if (dock.host.hasAttribute("data-mineru-full-text")) this.setSidebarOpen(state, false);
+			else this.clearNativeTabSelection(dock);
+		});
+		dock.observer.observe(nav, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
+		dock.observer.observe(dock.host, { attributes: true, attributeFilter: ["data-mineru-full-text"] });
+		return dock;
 	},
 
-	insertToolbarButton(toolbar, button, separator = null) {
-		if (!toolbar || !button) return;
-		let syncButton = toolbar.querySelector?.("#zotero-tb-sync");
-		if (syncButton?.parentNode === toolbar) {
-			let insertBefore = syncButton.nextSibling;
-			if (separator) {
-				if (insertBefore) {
-					toolbar.insertBefore(separator, insertBefore);
-				}
-				else {
-					toolbar.appendChild(separator);
-				}
-			}
-			if (insertBefore) {
-				toolbar.insertBefore(button, insertBefore);
-			}
-			else {
-				toolbar.appendChild(button);
-			}
+	clearNativeTabSelection(dock) {
+		for (const tab of dock.nav.querySelectorAll('[role="tab"][aria-selected="true"]:not(.zc-sidebar-tab)')) {
+			tab.setAttribute("aria-selected", "false");
+		}
+	},
+
+	setDockActive(dock, active) {
+		dock.host.toggleAttribute("data-zotero-copilot", active);
+		dock.page.hidden = !active;
+		dock.button.setAttribute("aria-selected", String(active));
+		if (active) this.clearNativeTabSelection(dock);
+		else if (dock.nav.isConnected && !dock.host.hasAttribute("data-mineru-full-text")) dock.nav.render?.();
+	},
+
+	expandSidebarDock({ window }, dock) {
+		if (dock.kind === "library" && window.ZoteroPane.itemPane?.collapsed) window.ZoteroPane.toggleItemPane();
+		if (dock.kind === "reader" && window.ZoteroContextPane?.collapsed) window.ZoteroContextPane.collapsed = false;
+	},
+
+	closeMineruDock(window, dock) {
+		const button = dock.nav.querySelector(".mineru-full-text-tab");
+		if (button) {
+			button.click();
 			return;
 		}
-		let divider = Array.from(toolbar.children || []).find((child) => {
-			let name = String(child.localName || "").toLowerCase();
-			if (["spacer", "spring", "toolbarspacer", "toolbarspacer"].includes(name)) return true;
-			let flex = child.getAttribute?.("flex");
-			return flex && flex !== "0";
-		});
-		if (divider) {
-			if (separator) {
-				toolbar.insertBefore(separator, divider);
+		// A layout change can remove MinerU's tab while its page is still active.
+		const mineru = window.ZoteroMineru?.fullText?.dock;
+		const mineruDock = mineru?.windows.get(window)?.[dock.kind];
+		if (mineruDock) mineru.setActive(mineruDock, false);
+	},
+
+	setSidebarOpen(state, selected) {
+		state.sidebarSelected = selected;
+		this.setBoolPref("sidebarOpen", selected);
+		this.updateSidebarDock(state);
+	},
+
+	updateSidebarDock(state) {
+		const { window, libraryDock, readerDock } = state;
+		if (!libraryDock || !readerDock) return;
+		const library = window.Zotero_Tabs?.selectedType === "library";
+		const pdf = !library && this.getCurrentReaderPDFAttachment(window);
+		readerDock.wrapper.hidden = !pdf;
+		const dock = state.sidebarSelected ? (library ? libraryDock : pdf ? readerDock : null) : null;
+		const previous = state.activeDock;
+		if (dock !== previous) {
+			state.activeDock = dock;
+			state.isOpen = !!dock;
+			const scrollTop = previous ? state.messages.scrollTop : null;
+			if (dock) {
+				if (dock.host.hasAttribute("data-mineru-full-text")) this.closeMineruDock(window, dock);
+				this.setDockActive(dock, true);
+				this.expandSidebarDock(state, dock);
+				dock.page.append(state.root);
+				if (scrollTop !== null) state.messages.scrollTop = scrollTop;
 			}
-			toolbar.insertBefore(button, divider);
-			return;
+			if (previous) this.setDockActive(previous, false);
+			if (!dock) {
+				this.setSessionActionsOpen(state, false);
+				this.hideContextMenu(state);
+				this.hideProfileMenu(state);
+			}
+			this.watchReadingSelection(state);
 		}
-		if (separator) {
-			toolbar.appendChild(separator);
+		if (!dock) return;
+		this.refreshCurrentItemFromSelection(state);
+		this.updateContextButtonVisibility(state);
+		if (state.sessionMode === "reading") this.followReadingSelection(state);
+		if (!previous) {
+			this.renderProfileMenu(state);
+			this.renderSessionMenu(state);
+			this.setComposerInputHeight(state, state.input.offsetHeight || 96);
+			if (state.sessionMode === "manager") {
+				this.refreshReadingManager(state).catch(error => this.handleStateError(state, "加载阅读笔记失败", error));
+			}
+			if (!state.sessionsReady && state.sessionMode === "independent") {
+				this.refreshSessions(state).catch(error => this.handleStateError(state, "初始化会话失败", error));
+			}
 		}
-		toolbar.appendChild(button);
 	},
 
 	buildViewUI(doc) {
@@ -671,12 +682,6 @@ ZoteroCopilot = {
 	},
 
 	attachViewListeners(state) {
-		state.onToolbarButtonClick = () => {
-			this.refreshCurrentItemFromSelection(state);
-			this.setSidebarOpen(state, !state.isOpen);
-		};
-		this.bindToolbarToggleButton(state, state.toolbarButton);
-
 		state.onNewChatClick = () => this.handleNewChat(state).catch((e) => this.handleStateError(state, "新建会话失败", e));
 		state.newChatButton.addEventListener("click", state.onNewChatClick);
 		const runSessionAction = (action, message) => () => {
@@ -907,7 +912,6 @@ ZoteroCopilot = {
 			if (!this.canAcceptDrop(state.window, event, { allowSelectionFallback: true })) return;
 			event.preventDefault();
 			state.input.classList.remove("is-dragging");
-			this.setSidebarOpen(state, true);
 			this.handleDrop(state, event).catch((e) => this.handleStateError(state, "添加上下文失败", e));
 		};
 		for (let [name, fn] of [["dragenter", state.onDragEnter], ["dragover", state.onDragOver], ["dragleave", state.onDragLeave], ["drop", state.onDrop]]) {
@@ -953,7 +957,6 @@ ZoteroCopilot = {
 	},
 
 	detachViewListeners(state) {
-		this.unbindToolbarToggleButton(state, state.toolbarButton);
 		state.newChatButton?.removeEventListener("click", state.onNewChatClick);
 		state.sessionSettingsButton?.removeEventListener("click", state.onSessionSettingsClick);
 		state.sessionActions?.removeEventListener("keydown", state.onSessionActionsKeyDown);
@@ -1034,62 +1037,6 @@ ZoteroCopilot = {
 		state.currentItem = this.getSelectedItem(state.window) || this.getCurrentReaderContextItem(state.window);
 	},
 
-	setSidebarOpen(state, isOpen) {
-		state.isOpen = !!isOpen;
-		if (!state.isOpen) this.setSessionActionsOpen(state, false);
-		this.setBoolPref("sidebarOpen", state.isOpen);
-		state.panel.hidden = !state.isOpen;
-		state.splitter.hidden = !state.isOpen;
-		state.panel.collapsed = !state.isOpen;
-		state.splitter.collapsed = !state.isOpen;
-		if (state.panel.style) {
-			state.panel.style.display = state.isOpen ? "" : "none";
-		}
-		if (state.splitter.style) {
-			state.splitter.style.display = state.isOpen ? "" : "none";
-		}
-		this.updateToolbarButtons(state);
-		this.watchReadingSelection(state);
-		if (state.isOpen) {
-			this.refreshCurrentItemFromSelection(state);
-			this.renderProfileMenu(state);
-			this.renderSessionMenu(state);
-			this.updateContextButtonVisibility(state);
-			this.setComposerInputHeight(state, state.input?.offsetHeight || 96);
-			if (state.sessionMode === "reading") this.followReadingSelection(state);
-			if (state.sessionMode === "manager") {
-				this.refreshReadingManager(state).catch(error => this.handleStateError(state, "加载阅读笔记失败", error));
-			}
-			if (!state.sessionsReady && state.sessionMode === "independent") {
-				this.refreshSessions(state).catch(error => this.handleStateError(state, "初始化会话失败", error));
-			}
-		}
-	},
-
-	bindToolbarToggleButton(state, button) {
-		if (!button) return;
-		button.oncommand = state.onToolbarButtonClick;
-		button.addEventListener("command", state.onToolbarButtonClick);
-		button.addEventListener("click", state.onToolbarButtonClick);
-		button.addEventListener("mouseup", state.onToolbarButtonClick);
-	},
-
-	unbindToolbarToggleButton(state, button) {
-		if (!button) return;
-		button.removeEventListener("command", state.onToolbarButtonClick);
-		button.removeEventListener("click", state.onToolbarButtonClick);
-		button.removeEventListener("mouseup", state.onToolbarButtonClick);
-		button.oncommand = null;
-	},
-
-	updateToolbarButtons(state) {
-		for (let button of [state.toolbarButton]) {
-			if (!button) continue;
-			button.classList.toggle("is-checked", state.isOpen);
-			button.setAttribute("aria-pressed", state.isOpen ? "true" : "false");
-		}
-	},
-
 	getCurrentReaderContextItem(window) {
 		let attachment = this.getCurrentReaderPDFAttachment(window);
 		if (attachment) return attachment;
@@ -1104,8 +1051,9 @@ ZoteroCopilot = {
 			let readerAPI = Zotero.Reader || window?.Zotero?.Reader || null;
 			let reader = selectedTabID && readerAPI?.getByTabID ? readerAPI.getByTabID(selectedTabID) : null;
 			let tab = null;
-			if (!reader && tabs) {
-				tab = tabs.getTab?.(selectedTabID) || tabs._getTab?.(selectedTabID) || tabs.selectedTab || null;
+			if (!reader && tabs && selectedTabID) {
+				let tabEntry = tabs.getTabInfo?.(selectedTabID) || tabs.getTab?.(selectedTabID) || tabs._getTab?.(selectedTabID) || tabs.selectedTab;
+				tab = tabEntry?.tab || tabEntry;
 				reader = tab?.reader || tab?.data?.reader || null;
 			}
 			let itemID = reader?.itemID || reader?.item?.id || reader?._item?.id || reader?.data?.itemID || tab?.itemID || tab?.data?.itemID || null;
@@ -3155,45 +3103,25 @@ ZoteroCopilot = {
 
 	getViewCSS() {
 		return `
-			#zotero-copilot-panel {
-				min-width: 340px;
-				width: auto;
-				max-width: 840px;
-				overflow: hidden;
-				border-left: 1px solid rgba(127, 127, 127, 0.28);
-				background: var(--material-sidepane, #f6f6f6);
-				position: relative;
-				z-index: auto;
-				flex: 0 0 auto;
+			[data-zotero-copilot] > #zotero-item-pane-content,
+			[data-zotero-copilot] > #zotero-context-pane-deck,
+			#zotero-item-pane[collapsed="true"] > .zc-sidebar-page,
+			#zotero-context-pane[collapsed="true"] .zc-sidebar-page,
+			.zc-sidebar-page[hidden],
+			.zc-sidebar-tab-wrapper[hidden] { display:none !important; }
+			.zc-sidebar-page { display:flex; flex:1 1 0; min-width:0; min-height:0; overflow:hidden; }
+			.zc-sidebar-page > .zc-pane-root { flex:1 1 0; min-width:0; }
+			.zc-sidebar-tab-wrapper { display:flex; align-items:center; justify-content:center; }
+			.zc-sidebar-tab.btn {
+				display:grid; place-items:center; appearance:none; width:28px; height:28px;
+				padding:4px; margin:0; border:0; border-radius:5px; background:transparent;
 			}
-			#zotero-copilot-splitter {
-				border-left: 1px solid rgba(127,127,127,0.14);
-				border-right: 1px solid rgba(127,127,127,0.14);
-				background: rgba(127,127,127,0.06);
-				cursor: ew-resize;
+			.zc-sidebar-tab.btn:hover { background:var(--fill-quinary, ButtonFace); }
+			.zc-sidebar-tab.btn[aria-selected="true"] {
+				background:var(--fill-quarternary, SelectedItem);
+				box-shadow:inset 0 0 0 1px var(--accent-blue, Highlight);
 			}
-			.zotero-copilot-toolbar-button {
-				display: inline-flex;
-				align-items: center;
-			}
-			toolbarseparator.zotero-copilot-toolbar-separator,
-			.zotero-copilot-toolbar-separator {
-				display:inline-block;
-				width:1px;
-				height:16px;
-				margin:0 6px;
-				background:rgba(127,127,127,0.28);
-				vertical-align:middle;
-			}
-			.zotero-copilot-toolbar-button.is-checked {
-				opacity: 1;
-			}
-			.zc-toolbar-icon {
-				width: 16px;
-				height: 16px;
-				display: inline-block;
-				vertical-align: middle;
-			}
+			.zc-sidebar-tab img { width:16px; height:16px; pointer-events:none; }
 			.zc-pane-root {
 				--zc-bg-1: #f6f6f6;
 				--zc-bg-2: #efefef;

@@ -4,7 +4,7 @@ Zotero Copilot is a plugin for Zotero 8–10 that adds a chat sidebar to Zotero 
 
 ## Features
 
-- Standalone Copilot sidebar inside the Zotero main window
+- Copilot in Zotero’s existing right-hand pane in the library and tabbed PDF reader
 - Local SQLite history for independent chats and a reading conversation for each Zotero item
 - Context ingestion from dragged Zotero items, active PDF attachments, and MinerU Markdown results
 - Configurable model providers, models, system prompts, and auto-title model
@@ -20,6 +20,8 @@ Older unlinked results are reused only when there is one PDF and one parse attac
 Copilot prepares queued PDFs and article summaries when you send a message. If the turn needs a PDF upload to MinerU, one confirmation covers all uploads for that turn. Canceling skips uploads, and regular PDF sources can still use Zotero's local full text.
 
 ## Chat context and recovery
+
+Select **Copilot** in the right-hand sidebar. When the Copilot page is open, it follows you between the library and tabbed PDFs. Drag library items or PDF attachments into the chat input to add them as context.
 
 Use **阅读笔记** to follow the selected library item or the open PDF. Attachments under the same bibliographic item share a conversation. The current document is offered as a removable source. **独立会话** keeps a separate list of chats for general or cross-document questions.
 
