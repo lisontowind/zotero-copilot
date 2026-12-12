@@ -3,7 +3,7 @@
     "zotero-copilot@example.com": {
       "updates": [
         {
-          "version": "0.3.46",
+          "version": "0.3.47",
           "update_link": "https://github.com/XinJZhou/zotero-copilot/releases/latest/download/zotero-copilot.xpi",
           "applications": {
             "zotero": {
