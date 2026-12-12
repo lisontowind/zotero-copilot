@@ -89,7 +89,7 @@ The workflow in [`.github/workflows/release.yml`](./.github/workflows/release.ym
 
 ## Repository
 
-- Homepage: <https://github.com/lisontowind/zotero-copilot>
+- Homepage: <https://github.com/XinJZhou/zotero-copilot>
 - Add-on ID: `zotero-copilot@example.com`
 
 ## License

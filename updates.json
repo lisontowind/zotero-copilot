@@ -4,7 +4,7 @@
       "updates": [
         {
           "version": "0.3.46",
-          "update_link": "https://github.com/lisontowind/zotero-copilot/releases/latest/download/zotero-copilot.xpi",
+          "update_link": "https://github.com/XinJZhou/zotero-copilot/releases/latest/download/zotero-copilot.xpi",
           "applications": {
             "zotero": {
               "strict_min_version": "8.0",

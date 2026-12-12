@@ -7,9 +7,9 @@ This repository contains a Zotero 8–10 plugin that adds a Copilot page to the 
 Current plugin identity:
 
 - Add-on ID: `zotero-copilot@example.com`
-- Current version: `0.3.46`
-- Author: `Lisontowind`
-- GitHub repo: `https://github.com/lisontowind/zotero-copilot`
+- Current version: `0.3.47`
+- Author: `XinJZhou`
+- GitHub repo: `https://github.com/XinJZhou/zotero-copilot`
 
 Main runtime files:
 
@@ -484,7 +484,7 @@ Default pref declarations.
 
 ## Current Status Summary
 
-As of version `0.3.46`:
+As of version `0.3.47`:
 
 - `build.ps1` packages the current manifest version as `dist\\zotero-copilot-<version>.xpi`.
 - Zotero `8.0` through `10.0.*` are supported. Library tools prefer `getSelectedLibraryIDs()` on Zotero 10 and retain the singular fallback for Zotero 8/9; selections spanning libraries require an explicit single-library selection.
